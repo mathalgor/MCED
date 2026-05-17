@@ -48,6 +48,13 @@ def main() -> int:
     total_edge = total_bg_in_gray = total_outside_gray = 0
     seg_edge_count = seg_bg_count = 0
     seg_edge_extent = seg_bg_extent = 0
+    # Strength-weighted masses for --strength-weighted training mode.
+    # Each accumulates sum-of-weights over the relevant class:
+    #   bg_mass_X  = sum( over_pw_X(g) )  over bg pixels  (target=0, in gray)
+    #   edge_mass_X = sum( under_pw_X(g) ) over edge pixels (target=1)
+    bg_mass_lin = edge_mass_lin = 0.0
+    bg_mass_inv = edge_mass_inv = 0.0
+    EPS_INV = 0.05
     n_pairs = 0
     for gp in sorted(args.gray_dir.iterdir()):
         if not gp.is_file() or gp.suffix.lower() not in IMAGE_EXTS:
@@ -67,6 +74,17 @@ def main() -> int:
         total_bg_in_gray += int((in_gray & ~edge).sum())
         total_outside_gray += int((~in_gray).sum())
         n_pairs += 1
+
+        # Strength weighting masses (edge=1 tensor convention).
+        # Compute over IN-GRAY only — matches --gate-by-gray training.
+        g_t = ((255.0 - g.astype(np.float32)) / 255.0)[in_gray]
+        e_t = edge[in_gray]
+        # linear: over_pw=(1-g), under_pw=g
+        bg_mass_lin += float(((1.0 - g_t) * (~e_t)).sum())
+        edge_mass_lin += float((g_t * e_t).sum())
+        # inverse: over_pw=1/(g+eps), under_pw=1/(1-g+eps)
+        bg_mass_inv += float((1.0 / (g_t + EPS_INV) * (~e_t)).sum())
+        edge_mass_inv += float((1.0 / (1.0 - g_t + EPS_INV) * e_t).sum())
 
         # Segment-level stats: per-segment classification by target_mean > 0.5.
         gray01 = (255.0 - g.astype(np.float32)) / 255.0
@@ -137,6 +155,27 @@ def main() -> int:
         print(f"  suggested sweep: {se_ew:.2f}, {se_ew*1.3:.2f}, {se_ew*1.6:.2f}")
     else:
         print("  no bg segments — every gray segment is selected as edge")
+
+    print()
+    print("--- pixel + --strength-weighted --strength-shape linear (gated) ---")
+    if bg_mass_lin > 0:
+        ew_lin = edge_mass_lin / bg_mass_lin
+        print(f"  natural edge_weight (edge_mass / bg_mass): {ew_lin:.3f}")
+        print(f"  suggested sweep: {ew_lin:.2f}, {ew_lin*1.3:.2f}, {ew_lin*1.6:.2f}")
+    else:
+        print("  no bg mass — every in-gray pixel is in the outline")
+
+    print()
+    print("--- pixel + --strength-weighted --strength-shape inverse (gated) ---")
+    if bg_mass_inv > 0:
+        ew_inv = edge_mass_inv / bg_mass_inv
+        print(f"  natural edge_weight (edge_mass / bg_mass): {ew_inv:.4f}")
+        print(f"  suggested sweep: {ew_inv:.3f}, {ew_inv*1.3:.3f}, {ew_inv*1.6:.3f}")
+        print(f"  note: inverse weights blow bg_mass up by ~20x at bg/weak "
+              f"pixels, so natural edge_weight here is much smaller than the "
+              f"unweighted version above")
+    else:
+        print("  no bg mass — every in-gray pixel is in the outline")
     return 0
 
 
