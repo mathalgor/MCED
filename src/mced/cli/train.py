@@ -304,20 +304,25 @@ def main() -> int:
 
             log.append({"epoch": epoch, "dt_s": dt, "train": tr, "test": ev})
 
-            # checkpoints — best.pt by class-balanced wrong rate (insensitive
-            # to imbalance, unlike raw wrong_px which favours "predict bg").
-            ev_metric = ev["wrong_bal"] if ev is not None else None
+            # best.pt by class-balanced wrong rate (insensitive to
+            # imbalance). Prefer test wrong_bal when a test set exists;
+            # otherwise fall back to train wrong_bal so we still capture
+            # the pre-collapse sweet spot. Train fallback is more
+            # overfit-prone but vastly better than only saving last.pt.
+            metric_source = "test" if ev is not None else "train"
+            ref = ev if ev is not None else tr
+            ev_metric = ref["wrong_bal"]
             improved = (
-                ev_metric is not None
-                and ev_metric == ev_metric  # filter NaN (single-class image)
+                ev_metric == ev_metric  # NaN guard
                 and ev_metric < best_metric
             )
             if improved:
                 best_metric = ev_metric
                 torch.save(
                     {"model": model.state_dict(), "epoch": epoch,
-                     "test_wrong_bal": ev["wrong_bal"],
-                     "test_wrong_px": ev["wrong_px"],
+                     "best_metric_source": metric_source,
+                     "best_wrong_bal": ref["wrong_bal"],
+                     "best_wrong_px": ref["wrong_px"],
                      "args": vars(args)},
                     args.out_dir / "best.pt")
             if epoch % args.save_every == 0 or epoch == args.epochs:
