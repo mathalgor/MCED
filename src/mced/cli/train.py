@@ -91,6 +91,7 @@ def _epoch(
     is_train = opt is not None
     model.train(is_train)
     n_loss = n_wrong = n_total = n_over = n_under = 0
+    n_edge = n_bg = 0
     loss_sum = 0.0
     needs_seg = loss_type != "pixel"
     ctx = torch.enable_grad() if is_train else torch.no_grad()
@@ -130,13 +131,26 @@ def _epoch(
             n_over += hc["overshoot_px"]
             n_under += hc["undershoot_px"]
             n_total += hc["total_px"]
+            n_edge += hc["edge_px"]
+            n_bg += hc["bg_px"]
+    # Balanced wrong rate: 0.5 * (false-positive rate over bg
+    # + false-negative rate over edges). Insensitive to class imbalance
+    # so "predict bg everywhere" gives ~0.5 rather than the misleading
+    # tiny wrong_pct.
+    over_rate = n_over / max(1, n_bg)
+    under_rate = n_under / max(1, n_edge)
+    wrong_bal = 0.5 * (over_rate + under_rate) if n_edge > 0 and n_bg > 0 \
+        else float("nan")
     return {
         "loss": loss_sum / max(1, n_loss),
         "wrong_px": n_wrong,
         "overshoot_px": n_over,
         "undershoot_px": n_under,
         "total_px": n_total,
+        "edge_px": n_edge,
+        "bg_px": n_bg,
         "wrong_pct": 100.0 * n_wrong / max(1, n_total),
+        "wrong_bal": wrong_bal,
     }
 
 
@@ -247,7 +261,7 @@ def main() -> int:
 
     # ---------- train loop ----------
     log: list[dict] = []
-    best_wrong = float("inf")
+    best_metric = float("inf")
     t_start = time.perf_counter()
     try:
         for epoch in range(1, args.epochs + 1):
@@ -262,23 +276,33 @@ def main() -> int:
             dt = time.perf_counter() - t0
 
             line = (f"ep {epoch:4d}/{args.epochs}  "
-                    f"train loss={tr['loss']:.5f} wrong={tr['wrong_pct']:.2f}% "
+                    f"train loss={tr['loss']:.5f} "
+                    f"wrong={tr['wrong_pct']:.2f}%/bal={tr['wrong_bal']:.3f} "
                     f"(o={tr['overshoot_px']} u={tr['undershoot_px']})")
             if ev is not None:
-                line += (f"  test loss={ev['loss']:.5f} wrong={ev['wrong_pct']:.2f}% "
+                line += (f"  test loss={ev['loss']:.5f} "
+                         f"wrong={ev['wrong_pct']:.2f}%/bal={ev['wrong_bal']:.3f} "
                          f"(o={ev['overshoot_px']} u={ev['undershoot_px']})")
             line += f"  [{dt:.1f}s]"
             print(line, flush=True)
 
             log.append({"epoch": epoch, "dt_s": dt, "train": tr, "test": ev})
 
-            # checkpoints
-            improved = ev is not None and ev["wrong_px"] < best_wrong
+            # checkpoints — best.pt by class-balanced wrong rate (insensitive
+            # to imbalance, unlike raw wrong_px which favours "predict bg").
+            ev_metric = ev["wrong_bal"] if ev is not None else None
+            improved = (
+                ev_metric is not None
+                and ev_metric == ev_metric  # filter NaN (single-class image)
+                and ev_metric < best_metric
+            )
             if improved:
-                best_wrong = ev["wrong_px"]
+                best_metric = ev_metric
                 torch.save(
                     {"model": model.state_dict(), "epoch": epoch,
-                     "test_wrong_px": ev["wrong_px"], "args": vars(args)},
+                     "test_wrong_bal": ev["wrong_bal"],
+                     "test_wrong_px": ev["wrong_px"],
+                     "args": vars(args)},
                     args.out_dir / "best.pt")
             if epoch % args.save_every == 0 or epoch == args.epochs:
                 torch.save(

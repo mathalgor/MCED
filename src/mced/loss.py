@@ -363,10 +363,14 @@ def hard_pixel_counts(
     target_b = target > target_thr
     overshoot = int((pred_b & ~target_b).sum().item())
     undershoot = int((~pred_b & target_b).sum().item())
+    edge_px = int(target_b.sum().item())
     total = int(target.numel())
+    bg_px = total - edge_px
     return {
         "overshoot_px": overshoot,
         "undershoot_px": undershoot,
         "wrong_px": overshoot + undershoot,
+        "edge_px": edge_px,
+        "bg_px": bg_px,
         "total_px": total,
     }
