@@ -46,33 +46,35 @@ def _one_loss(
     pred: torch.Tensor, y: torch.Tensor,
     loss_type: str, seg_ctx: tuple | None, balanced: bool,
     touching_ctx: tuple | None, gray_mask: torch.Tensor | None,
+    edge_weight: float,
 ) -> torch.Tensor:
     if loss_type == "pixel":
-        return pixel_loss(pred, y, balanced=balanced, mask=gray_mask)[0]
+        return pixel_loss(pred, y, balanced=balanced, mask=gray_mask,
+                          edge_weight=edge_weight)[0]
     if touching_ctx is not None:
-        # Cached "touching" path: per-segment target means + weights come
-        # from the full image; cropped labels reference the full segment
-        # IDs so partial segments are still judged against their full GT.
         labels, target_means, sizes, extents = touching_ctx
         weights = sizes if loss_type == "segment-count" else extents
         return segment_loss_touching(
-            pred, labels, target_means, weights.float(), balanced=balanced)[0]
+            pred, labels, target_means, weights.float(),
+            balanced=balanced, edge_weight=edge_weight)[0]
     segments, sizes, extents = seg_ctx
     weights = sizes if loss_type == "segment-count" else extents
-    return segment_loss(pred, y, segments, weights.float(), balanced=balanced)[0]
+    return segment_loss(pred, y, segments, weights.float(),
+                        balanced=balanced, edge_weight=edge_weight)[0]
 
 
 def _loss_for(
     outs: list[torch.Tensor], y: torch.Tensor, deep: bool,
     loss_type: str, seg_ctx: tuple | None, balanced: bool,
     touching_ctx: tuple | None, gray_mask: torch.Tensor | None,
+    edge_weight: float,
 ) -> torch.Tensor:
     if deep:
         return sum(_one_loss(o, y, loss_type, seg_ctx, balanced,
-                             touching_ctx, gray_mask)
+                             touching_ctx, gray_mask, edge_weight)
                    for o in outs)
     return _one_loss(outs[-1], y, loss_type, seg_ctx, balanced,
-                     touching_ctx, gray_mask)
+                     touching_ctx, gray_mask, edge_weight)
 
 
 def _epoch(
@@ -84,6 +86,7 @@ def _epoch(
     loss_type: str,
     balanced: bool,
     gate_by_gray: bool,
+    edge_weight: float,
 ) -> dict[str, float]:
     is_train = opt is not None
     model.train(is_train)
@@ -115,7 +118,7 @@ def _epoch(
                 gray_mask = (x > 0).to(x.dtype)
             outs = model(x)
             loss = _loss_for(outs, y, deep, loss_type, seg_ctx, balanced,
-                             touching_ctx, gray_mask)
+                             touching_ctx, gray_mask, edge_weight)
             if is_train:
                 opt.zero_grad()
                 loss.backward()
@@ -168,6 +171,12 @@ def main() -> int:
                          "loss: split segments into edge / bg by target_mean")
     ap.add_argument("--unbalanced", dest="balanced", action="store_false",
                     help="raw sum — collapses to 'predict bg' on sparse data")
+    ap.add_argument("--edge-weight", type=float, default=1.0,
+                    help="(balanced losses only) multiplier on the edge "
+                         "class term. 1.0 = fully balanced (default); "
+                         "<1.0 = less aggressive (e.g. 0.3 pushes the "
+                         "model toward fewer / cleaner edges); >1.0 = "
+                         "more aggressive")
     ap.add_argument("--gate-by-gray", action="store_true",
                     help="(pixel loss only) mask the loss to pixels inside "
                          "multi-Canny gray segments (gray > 0). Aligns "
@@ -233,6 +242,7 @@ def main() -> int:
     print(f"model: TED  params={count_parameters(model):,}  device={args.device}  "
           f"deep_supervision={args.deep}  lr={args.lr}  loss={args.loss}"
           f"{' (balanced)' if args.balanced else ''}"
+          f"{f' edge_weight={args.edge_weight}' if (args.balanced and args.edge_weight != 1.0) else ''}"
           f"{' [gate-by-gray]' if (args.gate_by_gray and args.loss == 'pixel') else ''}")
 
     # ---------- train loop ----------
@@ -243,9 +253,11 @@ def main() -> int:
         for epoch in range(1, args.epochs + 1):
             t0 = time.perf_counter()
             tr = _epoch(model, train_loader, args.device, args.deep, opt,
-                        args.loss, args.balanced, args.gate_by_gray)
+                        args.loss, args.balanced, args.gate_by_gray,
+                        args.edge_weight)
             ev = _epoch(model, test_loader, args.device, args.deep, None,
-                        args.loss, args.balanced, args.gate_by_gray) \
+                        args.loss, args.balanced, args.gate_by_gray,
+                        args.edge_weight) \
                 if test_loader is not None else None
             dt = time.perf_counter() - t0
 

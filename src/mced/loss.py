@@ -32,6 +32,7 @@ def pixel_loss(
     reduction: str = "mean",
     balanced: bool = False,
     mask: torch.Tensor | None = None,
+    edge_weight: float = 1.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Differentiable overshoot+undershoot loss.
 
@@ -85,7 +86,8 @@ def pixel_loss(
             if m is not None else target.sum().clamp_min(1.0)
         over_v = overshoot.sum() / bg_count
         under_v = undershoot.sum() / edge_count
-        return over_v + under_v, {"overshoot": over_v, "undershoot": under_v}
+        return over_v + edge_weight * under_v, {
+            "overshoot": over_v, "undershoot": under_v}
 
     total = overshoot + undershoot
     if reduction == "mean":
@@ -190,12 +192,15 @@ def compute_segments(
 def _balance_by_class(
     err: torch.Tensor, w: torch.Tensor, target_means: torch.Tensor,
     edge_thr: float = 0.5,
+    edge_weight: float = 1.0,
 ) -> torch.Tensor:
     """Class-balanced weighted mean: split segments into edge / bg by
     ``target_mean > edge_thr``, compute one weighted mean per class so
     each class contributes the same regardless of how many segments fall
-    in it, and sum the two terms. Mirrors the pixel-loss balanced
-    decomposition at the segment level."""
+    in it, and sum the two terms (with ``edge_weight`` scaling the edge
+    term — 1.0 = fully balanced, <1.0 less aggressive on edges, >1.0
+    more). Mirrors the pixel-loss balanced decomposition at the segment
+    level."""
     if err.numel() == 0:
         return err.sum()
     is_edge = target_means > edge_thr
@@ -204,7 +209,7 @@ def _balance_by_class(
     bg_w_sum = (w * is_bg).sum().clamp_min(1.0)
     edge_term = (err * w * is_edge).sum() / edge_w_sum
     bg_term = (err * w * is_bg).sum() / bg_w_sum
-    return edge_term + bg_term
+    return bg_term + edge_weight * edge_term
 
 
 def segment_loss_touching(
@@ -213,6 +218,7 @@ def segment_loss_touching(
     target_means_full: torch.Tensor,
     weights_full: torch.Tensor,
     balanced: bool = False,
+    edge_weight: float = 1.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Segment-aware loss for cropped training, "touching" semantics.
 
@@ -272,7 +278,8 @@ def segment_loss_touching(
     w_present = w[present]
     if balanced:
         tmeans_present = tmeans[present]
-        loss = _balance_by_class(err_present, w_present, tmeans_present)
+        loss = _balance_by_class(err_present, w_present, tmeans_present,
+                                 edge_weight=edge_weight)
     else:
         w_sum = w_present.sum().clamp_min(1.0)
         loss = (err_present * w_present).sum() / w_sum
@@ -288,6 +295,7 @@ def segment_loss(
     segments: torch.Tensor,
     weights: torch.Tensor,
     balanced: bool = False,
+    edge_weight: float = 1.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Per-segment |mean(sigmoid(pred)) - mean(target)|, weighted.
 
@@ -333,7 +341,7 @@ def segment_loss(
     err = (s_sum / denom - t_mean).abs()
 
     if balanced:
-        loss = _balance_by_class(err, w, t_mean)
+        loss = _balance_by_class(err, w, t_mean, edge_weight=edge_weight)
     else:
         w_sum = w.sum().clamp_min(1.0)
         loss = (err * w).sum() / w_sum
