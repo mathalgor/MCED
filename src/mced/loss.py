@@ -31,6 +31,7 @@ def pixel_loss(
     target: torch.Tensor,
     reduction: str = "mean",
     balanced: bool = False,
+    mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Differentiable overshoot+undershoot loss.
 
@@ -47,6 +48,11 @@ def pixel_loss(
             the model collapse to "predict background everywhere" on
             edge-sparse images (typical: edges are 1–5% of pixels).
             Standard in HED / RCF / BDCN / TEED.
+        mask: optional same-shape float tensor with non-zero values for
+            pixels to keep and zero for pixels to ignore. Used by
+            ``--gate-by-gray`` in training so the loss is only computed
+            inside multi-Canny segments — matches what
+            ``mced-infer --segment-postproc`` does at inference.
 
     Returns:
         ``(loss, parts)`` where ``parts`` is ``{'overshoot': ..., 'undershoot': ...}``
@@ -60,16 +66,35 @@ def pixel_loss(
     s = torch.sigmoid(pred_logits)
     overshoot = s * (1.0 - target)
     undershoot = (1.0 - s) * target
+    if mask is not None:
+        if mask.shape != pred_logits.shape:
+            raise ValueError(
+                f"mask shape {tuple(mask.shape)} != "
+                f"pred shape {tuple(pred_logits.shape)}")
+        m = (mask > 0).to(pred_logits.dtype)
+        overshoot = overshoot * m
+        undershoot = undershoot * m
+    else:
+        m = None
 
     if balanced:
-        bg_count = (1.0 - target).sum().clamp_min(1.0)
-        edge_count = target.sum().clamp_min(1.0)
+        keep = 1.0 if m is None else m
+        bg_count = ((1.0 - target) * keep).sum().clamp_min(1.0) \
+            if m is not None else (1.0 - target).sum().clamp_min(1.0)
+        edge_count = (target * keep).sum().clamp_min(1.0) \
+            if m is not None else target.sum().clamp_min(1.0)
         over_v = overshoot.sum() / bg_count
         under_v = undershoot.sum() / edge_count
         return over_v + under_v, {"overshoot": over_v, "undershoot": under_v}
 
     total = overshoot + undershoot
     if reduction == "mean":
+        if m is not None:
+            denom = m.sum().clamp_min(1.0)
+            return total.sum() / denom, {
+                "overshoot": overshoot.sum() / denom,
+                "undershoot": undershoot.sum() / denom,
+            }
         return total.mean(), {
             "overshoot": overshoot.mean(),
             "undershoot": undershoot.mean(),

@@ -45,10 +45,10 @@ LOSS_CHOICES = ("pixel", "segment-count", "segment-extent")
 def _one_loss(
     pred: torch.Tensor, y: torch.Tensor,
     loss_type: str, seg_ctx: tuple | None, balanced: bool,
-    touching_ctx: tuple | None,
+    touching_ctx: tuple | None, gray_mask: torch.Tensor | None,
 ) -> torch.Tensor:
     if loss_type == "pixel":
-        return pixel_loss(pred, y, balanced=balanced)[0]
+        return pixel_loss(pred, y, balanced=balanced, mask=gray_mask)[0]
     if touching_ctx is not None:
         # Cached "touching" path: per-segment target means + weights come
         # from the full image; cropped labels reference the full segment
@@ -65,12 +65,14 @@ def _one_loss(
 def _loss_for(
     outs: list[torch.Tensor], y: torch.Tensor, deep: bool,
     loss_type: str, seg_ctx: tuple | None, balanced: bool,
-    touching_ctx: tuple | None,
+    touching_ctx: tuple | None, gray_mask: torch.Tensor | None,
 ) -> torch.Tensor:
     if deep:
-        return sum(_one_loss(o, y, loss_type, seg_ctx, balanced, touching_ctx)
+        return sum(_one_loss(o, y, loss_type, seg_ctx, balanced,
+                             touching_ctx, gray_mask)
                    for o in outs)
-    return _one_loss(outs[-1], y, loss_type, seg_ctx, balanced, touching_ctx)
+    return _one_loss(outs[-1], y, loss_type, seg_ctx, balanced,
+                     touching_ctx, gray_mask)
 
 
 def _epoch(
@@ -81,6 +83,7 @@ def _epoch(
     opt: torch.optim.Optimizer | None,
     loss_type: str,
     balanced: bool,
+    gate_by_gray: bool,
 ) -> dict[str, float]:
     is_train = opt is not None
     model.train(is_train)
@@ -107,9 +110,12 @@ def _epoch(
                     seg, sizes, extents = compute_segments(x[0, 0])
                     seg = seg.unsqueeze(0).unsqueeze(0).to(device)
                     seg_ctx = (seg, sizes.to(device), extents.to(device))
+            gray_mask = None
+            if loss_type == "pixel" and gate_by_gray:
+                gray_mask = (x > 0).to(x.dtype)
             outs = model(x)
             loss = _loss_for(outs, y, deep, loss_type, seg_ctx, balanced,
-                             touching_ctx)
+                             touching_ctx, gray_mask)
             if is_train:
                 opt.zero_grad()
                 loss.backward()
@@ -162,6 +168,11 @@ def main() -> int:
                          "loss: split segments into edge / bg by target_mean")
     ap.add_argument("--unbalanced", dest="balanced", action="store_false",
                     help="raw sum — collapses to 'predict bg' on sparse data")
+    ap.add_argument("--gate-by-gray", action="store_true",
+                    help="(pixel loss only) mask the loss to pixels inside "
+                         "multi-Canny gray segments (gray > 0). Aligns "
+                         "training with `mced-infer --segment-postproc` "
+                         "which only outputs inside gray segments")
     ap.add_argument("--save-every", type=int, default=10,
                     help="overwrite last.pt every N epochs (best.pt is saved on improvement)")
     ap.add_argument("--crop-size", type=int, default=512,
@@ -188,8 +199,10 @@ def main() -> int:
     train_root = args.data_root / "train"
     test_root = args.data_root / "test"
     crop = args.crop_size if args.crop_size > 0 else None
+    load_segments = args.loss != "pixel"
     train_ds = MCEDDataset(train_root, splits=tuple(args.splits),
-                           crop_size=crop, aug_only_d4=args.aug_only_d4)
+                           crop_size=crop, aug_only_d4=args.aug_only_d4,
+                           load_segments=load_segments)
     print(f"train: {len(train_ds)} samples  counts={train_ds.counts()}  "
           f"crop={crop}  batch={args.batch_size}"
           f"{'  aug_only_d4' if args.aug_only_d4 else ''}")
@@ -197,7 +210,8 @@ def main() -> int:
     test_ds = None
     if test_root.is_dir() and (test_root / "gray").is_dir():
         try:
-            test_ds = MCEDDataset(test_root, flat=True)
+            test_ds = MCEDDataset(test_root, flat=True,
+                                  load_segments=load_segments)
             print(f"test:  {len(test_ds)} samples")
         except RuntimeError as e:
             print(f"test:  skipped ({e})")
@@ -218,7 +232,8 @@ def main() -> int:
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     print(f"model: TED  params={count_parameters(model):,}  device={args.device}  "
           f"deep_supervision={args.deep}  lr={args.lr}  loss={args.loss}"
-          f"{' (balanced)' if args.balanced else ''}")
+          f"{' (balanced)' if args.balanced else ''}"
+          f"{' [gate-by-gray]' if (args.gate_by_gray and args.loss == 'pixel') else ''}")
 
     # ---------- train loop ----------
     log: list[dict] = []
@@ -228,9 +243,9 @@ def main() -> int:
         for epoch in range(1, args.epochs + 1):
             t0 = time.perf_counter()
             tr = _epoch(model, train_loader, args.device, args.deep, opt,
-                        args.loss, args.balanced)
+                        args.loss, args.balanced, args.gate_by_gray)
             ev = _epoch(model, test_loader, args.device, args.deep, None,
-                        args.loss, args.balanced) \
+                        args.loss, args.balanced, args.gate_by_gray) \
                 if test_loader is not None else None
             dt = time.perf_counter() - t0
 

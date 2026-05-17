@@ -140,6 +140,7 @@ class MCEDDataset(Dataset):
         flat: bool = False,
         crop_size: int | None = None,
         aug_only_d4: bool = False,
+        load_segments: bool = False,
     ) -> None:
         """If ``flat=True``, expects ``root/gray`` and ``root/mask`` directly
         (the layout of ``test/``). Otherwise expects the train layout
@@ -150,6 +151,7 @@ class MCEDDataset(Dataset):
         self.root = root
         self.splits = ("flat",) if flat else tuple(splits)
         self.crop_size = crop_size
+        self.load_segments = load_segments
 
         samples: list[Sample] = []
         if flat:
@@ -187,7 +189,7 @@ class MCEDDataset(Dataset):
                 f"shape mismatch for {s.gray_path.name}: "
                 f"gray={tuple(gray.shape)} mask={tuple(mask.shape)}")
 
-        seg_cache = _load_seg_cache(s.gray_path)
+        seg_cache = _load_seg_cache(s.gray_path) if self.load_segments else None
         seg_labels = seg_cache["labels"] if seg_cache is not None else None
 
         if self.crop_size is not None:
