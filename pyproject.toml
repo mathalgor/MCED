@@ -1,0 +1,24 @@
+[build-system]
+requires = [
+    "scikit-build-core>=0.8",
+    "nanobind>=2.0",
+]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "mced"
+version = "0.0.1"
+description = "Multi-Canny Edge Detector — training pipeline and C++ multi-Canny generator."
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[tool.scikit-build]
+minimum-version = "0.8"
+cmake.version = ">=3.18"
+build-dir = "build/{wheel_tag}"
+wheel.packages = ["src/mced"]
+
+# OpenCV (libopencv-dev / opencv-devel) must be installed at the system level;
+# we link against it via the system's CMake config.
