@@ -1,0 +1,119 @@
+"""MCED dataset.
+
+Expects this layout under `root`:
+
+    root/
+      gray/
+        real/<stem>.png         # multi-Canny maps (dark-on-white)
+        aug/<stem>__<tag>.png   # offline augmentations of the real pairs
+      mask/
+        real/<stem>.png         # reference outlines (dark-on-white)
+        aug/<stem>__<tag>.png
+
+For each gray file we require a mask file of the same name in the same
+sub-split (real vs aug). All loaded images are converted to **edge=1,
+background=0** in float32, so the model and loss work in the natural
+"edges are positive" convention regardless of how the files are stored
+on disk.
+
+Variable image sizes are supported with `batch_size=1`. For larger
+batches you must resize or crop to a fixed size yourself — there is no
+runtime augmentation here (everything geometric is offline; the dataset
+just reads files).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+import cv2
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
+
+
+@dataclass(frozen=True)
+class Sample:
+    gray_path: Path
+    mask_path: Path
+    split: str  # "real" or "aug"
+
+
+def _list_pairs(gray_dir: Path, mask_dir: Path, split: str) -> list[Sample]:
+    if not gray_dir.is_dir() or not mask_dir.is_dir():
+        return []
+    gray_files = {
+        p.stem: p for p in sorted(gray_dir.iterdir())
+        if p.is_file() and p.suffix.lower() in IMAGE_EXTS
+    }
+    mask_files = {
+        p.stem: p for p in sorted(mask_dir.iterdir())
+        if p.is_file() and p.suffix.lower() in IMAGE_EXTS
+    }
+    common = sorted(set(gray_files) & set(mask_files))
+    return [Sample(gray_files[s], mask_files[s], split) for s in common]
+
+
+def _to_edge_tensor(path: Path) -> torch.Tensor:
+    """Load a uint8 PNG saved as dark-on-white, return torch.float32
+    tensor of shape (1, H, W) with edge=1.0, background=0.0."""
+    img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        raise FileNotFoundError(f"cannot read image: {path}")
+    arr = (255.0 - img.astype(np.float32)) / 255.0
+    return torch.from_numpy(arr).unsqueeze(0)
+
+
+class MCEDDataset(Dataset):
+    """Paired (gray, mask) dataset for MCED training/eval."""
+
+    def __init__(
+        self,
+        root: str | Path,
+        splits: Iterable[str] = ("real", "aug"),
+    ) -> None:
+        root = Path(root)
+        if not root.is_dir():
+            raise FileNotFoundError(f"dataset root does not exist: {root}")
+        self.root = root
+        self.splits = tuple(splits)
+
+        samples: list[Sample] = []
+        for split in self.splits:
+            if split not in ("real", "aug"):
+                raise ValueError(f"unknown split: {split!r}")
+            samples.extend(_list_pairs(
+                root / "gray" / split, root / "mask" / split, split))
+        if not samples:
+            raise RuntimeError(
+                f"no paired samples found under {root} for splits={self.splits}")
+        self.samples = samples
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def counts(self) -> dict[str, int]:
+        out = {s: 0 for s in self.splits}
+        for s in self.samples:
+            out[s.split] += 1
+        return out
+
+    def __getitem__(self, idx: int) -> dict:
+        s = self.samples[idx]
+        gray = _to_edge_tensor(s.gray_path)
+        mask = _to_edge_tensor(s.mask_path)
+        if gray.shape != mask.shape:
+            raise RuntimeError(
+                f"shape mismatch for {s.gray_path.name}: "
+                f"gray={tuple(gray.shape)} mask={tuple(mask.shape)}")
+        return {
+            "gray": gray,                         # (1, H, W) float32, edges=1
+            "mask": mask,                         # (1, H, W) float32, edges=1
+            "name": s.gray_path.stem,
+            "split": s.split,
+        }
