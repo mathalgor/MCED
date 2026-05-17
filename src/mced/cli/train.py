@@ -29,7 +29,13 @@ import torch
 from torch.utils.data import DataLoader
 
 from mced.dataset import MCEDDataset
-from mced.loss import compute_segments, hard_pixel_counts, pixel_loss, segment_loss
+from mced.loss import (
+    compute_segments,
+    hard_pixel_counts,
+    pixel_loss,
+    segment_loss,
+    segment_loss_touching,
+)
 from mced.model import TED, count_parameters
 
 
@@ -39,9 +45,17 @@ LOSS_CHOICES = ("pixel", "segment-count", "segment-extent")
 def _one_loss(
     pred: torch.Tensor, y: torch.Tensor,
     loss_type: str, seg_ctx: tuple | None, balanced: bool,
+    touching_ctx: tuple | None,
 ) -> torch.Tensor:
     if loss_type == "pixel":
         return pixel_loss(pred, y, balanced=balanced)[0]
+    if touching_ctx is not None:
+        # Cached "touching" path: per-segment target means + weights come
+        # from the full image; cropped labels reference the full segment
+        # IDs so partial segments are still judged against their full GT.
+        labels, target_means, sizes, extents = touching_ctx
+        weights = sizes if loss_type == "segment-count" else extents
+        return segment_loss_touching(pred, labels, target_means, weights.float())[0]
     segments, sizes, extents = seg_ctx
     weights = sizes if loss_type == "segment-count" else extents
     return segment_loss(pred, y, segments, weights.float())[0]
@@ -50,10 +64,12 @@ def _one_loss(
 def _loss_for(
     outs: list[torch.Tensor], y: torch.Tensor, deep: bool,
     loss_type: str, seg_ctx: tuple | None, balanced: bool,
+    touching_ctx: tuple | None,
 ) -> torch.Tensor:
     if deep:
-        return sum(_one_loss(o, y, loss_type, seg_ctx, balanced) for o in outs)
-    return _one_loss(outs[-1], y, loss_type, seg_ctx, balanced)
+        return sum(_one_loss(o, y, loss_type, seg_ctx, balanced, touching_ctx)
+                   for o in outs)
+    return _one_loss(outs[-1], y, loss_type, seg_ctx, balanced, touching_ctx)
 
 
 def _epoch(
@@ -76,13 +92,23 @@ def _epoch(
             x = batch["gray"].to(device, non_blocking=True)
             y = batch["mask"].to(device, non_blocking=True)
             seg_ctx = None
+            touching_ctx = None
             if needs_seg:
-                # Segments come from the gray map; batch size is 1.
-                seg, sizes, extents = compute_segments(x[0, 0])
-                seg = seg.unsqueeze(0).unsqueeze(0).to(device)
-                seg_ctx = (seg, sizes.to(device), extents.to(device))
+                if "seg_labels" in batch:
+                    # Cache hit: use touching segments from disk.
+                    labels = batch["seg_labels"].to(device, non_blocking=True)
+                    target_means = batch["seg_target_means"][0].to(device)
+                    sizes = batch["seg_sizes"][0].to(device)
+                    extents = batch["seg_extents"][0].to(device)
+                    touching_ctx = (labels, target_means, sizes, extents)
+                else:
+                    # No cache: recompute on the (possibly cropped) gray.
+                    seg, sizes, extents = compute_segments(x[0, 0])
+                    seg = seg.unsqueeze(0).unsqueeze(0).to(device)
+                    seg_ctx = (seg, sizes.to(device), extents.to(device))
             outs = model(x)
-            loss = _loss_for(outs, y, deep, loss_type, seg_ctx, balanced)
+            loss = _loss_for(outs, y, deep, loss_type, seg_ctx, balanced,
+                             touching_ctx)
             if is_train:
                 opt.zero_grad()
                 loss.backward()

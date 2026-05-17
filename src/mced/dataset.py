@@ -69,9 +69,24 @@ def _to_edge_tensor(path: Path) -> torch.Tensor:
     return torch.from_numpy(arr).unsqueeze(0)
 
 
+def _load_seg_cache(gray_path: Path) -> dict | None:
+    """Return {'labels','sizes','extents','target_means'} or None if not cached."""
+    p = gray_path.with_suffix(".seg.npz")
+    if not p.exists():
+        return None
+    with np.load(p) as z:
+        return {
+            "labels": z["labels"],
+            "sizes": z["sizes"],
+            "extents": z["extents"],
+            "target_means": z["target_means"],
+        }
+
+
 def _random_crop_pair(
     gray: torch.Tensor, mask: torch.Tensor, size: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    seg_labels: np.ndarray | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, np.ndarray | None]:
     """Random crop to ``size`` x ``size`` on both members of the pair.
 
     If the image is smaller than ``size`` on any axis, scale up
@@ -89,12 +104,18 @@ def _random_crop_pair(
                           interpolation=cv2.INTER_NEAREST)
         gray = torch.from_numpy(g_np).unsqueeze(0)
         mask = torch.from_numpy(m_np).unsqueeze(0)
+        if seg_labels is not None:
+            seg_labels = cv2.resize(seg_labels, (new_w, new_h),
+                                    interpolation=cv2.INTER_NEAREST)
         h, w = new_h, new_w
     top = int(torch.randint(0, h - size + 1, (1,)).item())
     left = int(torch.randint(0, w - size + 1, (1,)).item())
     gray = gray[:, top:top + size, left:left + size].contiguous()
     mask = mask[:, top:top + size, left:left + size].contiguous()
-    return gray, mask
+    if seg_labels is not None:
+        seg_labels = np.ascontiguousarray(
+            seg_labels[top:top + size, left:left + size])
+    return gray, mask, seg_labels
 
 
 class MCEDDataset(Dataset):
@@ -148,11 +169,31 @@ class MCEDDataset(Dataset):
             raise RuntimeError(
                 f"shape mismatch for {s.gray_path.name}: "
                 f"gray={tuple(gray.shape)} mask={tuple(mask.shape)}")
+
+        seg_cache = _load_seg_cache(s.gray_path)
+        seg_labels = seg_cache["labels"] if seg_cache is not None else None
+
         if self.crop_size is not None:
-            gray, mask = _random_crop_pair(gray, mask, self.crop_size)
-        return {
+            gray, mask, seg_labels = _random_crop_pair(
+                gray, mask, self.crop_size, seg_labels)
+
+        out: dict = {
             "gray": gray,                         # (1, H, W) float32, edges=1
             "mask": mask,                         # (1, H, W) float32, edges=1
             "name": s.gray_path.stem,
             "split": s.split,
         }
+        if seg_cache is not None:
+            # Touching-segment training: labels keep referring to the FULL
+            # segment space; sizes/extents/target_means are for the full
+            # segments (so a partial segment in the crop is still judged
+            # against its full ground truth).
+            out["seg_labels"] = torch.from_numpy(
+                seg_labels.astype(np.int64)).unsqueeze(0)         # (1,H,W)
+            out["seg_sizes"] = torch.from_numpy(
+                seg_cache["sizes"].astype(np.int64))              # (N,)
+            out["seg_extents"] = torch.from_numpy(
+                seg_cache["extents"].astype(np.int64))            # (N,)
+            out["seg_target_means"] = torch.from_numpy(
+                seg_cache["target_means"].astype(np.float32))     # (N,)
+        return out

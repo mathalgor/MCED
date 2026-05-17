@@ -162,6 +162,76 @@ def compute_segments(
     )
 
 
+def segment_loss_touching(
+    pred_logits: torch.Tensor,
+    segments_cropped: torch.Tensor,
+    target_means_full: torch.Tensor,
+    weights_full: torch.Tensor,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Segment-aware loss for cropped training, "touching" semantics.
+
+    A segment stays one segment even when partially outside the crop. For
+    each segment that touches the crop:
+      * ``pred_mean_local``  = mean(sigmoid(pred)) over the visible pixels
+      * ``target_mean_full`` = mean(target) over the **full** segment
+        (precomputed on the un-cropped pair, supplied via the cache)
+      * weight = full-segment size / extent (also from the cache)
+
+    Args:
+        pred_logits: ``(B, 1, H, W)`` raw logits on the cropped window.
+        segments_cropped: ``(B, 1, H, W)`` int64 labels on the cropped
+            window. IDs reference the FULL segment space (0=bg, 1..N).
+        target_means_full: ``(N,)`` float in [0, 1] — cached mean target
+            per full segment.
+        weights_full: ``(N,)`` float — per-segment weight (sizes or extents
+            of the full segment).
+
+    Returns:
+        ``(loss, parts)`` with parts ``{'per_segment_err': (M,) for visible
+        segments, 'present_count': scalar}``.
+    """
+    if pred_logits.shape != segments_cropped.shape:
+        raise ValueError(
+            f"shape mismatch: pred={tuple(pred_logits.shape)} "
+            f"segments={tuple(segments_cropped.shape)}")
+    device = pred_logits.device
+    N = int(weights_full.numel())
+    if N == 0:
+        zero = torch.zeros((), device=device)
+        return zero, {"per_segment_err": torch.zeros(0, device=device),
+                      "present_count": zero}
+
+    s = torch.sigmoid(pred_logits).flatten()
+    seg = segments_cropped.to(device).flatten()
+    tmeans = target_means_full.to(device).float()
+    w = weights_full.to(device).float()
+
+    mask = seg > 0
+    idx = seg[mask] - 1  # 0..N-1, indexing the FULL segment list
+    s_sel = s[mask]
+
+    counts = torch.zeros(N, device=device).scatter_add(
+        0, idx, torch.ones_like(s_sel))
+    s_sum = torch.zeros(N, device=device).scatter_add(0, idx, s_sel)
+
+    present = counts > 0
+    if not present.any():
+        zero = torch.zeros((), device=device)
+        return zero, {"per_segment_err": torch.zeros(0, device=device),
+                      "present_count": zero}
+    denom = counts.clamp_min(1.0)
+    pred_mean = s_sum / denom
+    err = (pred_mean - tmeans).abs()
+    err_present = err[present]
+    w_present = w[present]
+    w_sum = w_present.sum().clamp_min(1.0)
+    loss = (err_present * w_present).sum() / w_sum
+    return loss, {
+        "per_segment_err": err_present,
+        "present_count": torch.tensor(float(present.sum().item()), device=device),
+    }
+
+
 def segment_loss(
     pred_logits: torch.Tensor,
     target: torch.Tensor,
