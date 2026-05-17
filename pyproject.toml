@@ -21,6 +21,7 @@ mced-augment  = "mced.cli.augment:main"
 mced-train    = "mced.cli.train:main"
 mced-infer    = "mced.cli.infer:main"
 mced-precompute-segments = "mced.cli.precompute_segments:main"
+mced-edge-ratio = "mced.cli.edge_ratio:main"
 
 [tool.scikit-build]
 minimum-version = "0.8"
