@@ -143,6 +143,12 @@ def main() -> int:
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--splits", nargs="+", default=["real", "aug"],
                     choices=["real", "aug"], help="train splits to use")
+    ap.add_argument("--aug-only-d4", action="store_true",
+                    help="when loading aug/, keep only the 7 bit-exact D4 "
+                         "transforms (r90/r180/r270 + flipH/V + trans/atrans) "
+                         "and skip the 20 nearest-neighbour 15° rotations. "
+                         "Useful if the 15° staircase mask is biasing the "
+                         "model toward over-prediction")
     ap.add_argument("--deep-supervision", dest="deep", action="store_true", default=True,
                     help="(default) sum loss over all 4 multi-scale outputs")
     ap.add_argument("--no-deep-supervision", dest="deep", action="store_false",
@@ -182,9 +188,11 @@ def main() -> int:
     train_root = args.data_root / "train"
     test_root = args.data_root / "test"
     crop = args.crop_size if args.crop_size > 0 else None
-    train_ds = MCEDDataset(train_root, splits=tuple(args.splits), crop_size=crop)
+    train_ds = MCEDDataset(train_root, splits=tuple(args.splits),
+                           crop_size=crop, aug_only_d4=args.aug_only_d4)
     print(f"train: {len(train_ds)} samples  counts={train_ds.counts()}  "
-          f"crop={crop}  batch={args.batch_size}")
+          f"crop={crop}  batch={args.batch_size}"
+          f"{'  aug_only_d4' if args.aug_only_d4 else ''}")
 
     test_ds = None
     if test_root.is_dir() and (test_root / "gray").is_dir():

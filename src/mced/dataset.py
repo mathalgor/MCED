@@ -36,6 +36,18 @@ from torch.utils.data import Dataset
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
 
+# Augmentation tags produced by mced-augment. D4 is bit-exact; the rN
+# variants are nearest-neighbour 15° rotations.
+D4_TAGS = frozenset({"r90", "r180", "r270", "flipH", "flipV", "trans", "atrans"})
+
+
+def _aug_tag(stem: str) -> str | None:
+    """Extract the '__<tag>' suffix from a `<root>__<tag>` aug filename;
+    return None if the stem does not contain '__'."""
+    if "__" not in stem:
+        return None
+    return stem.rsplit("__", 1)[1]
+
 
 @dataclass(frozen=True)
 class Sample:
@@ -127,6 +139,7 @@ class MCEDDataset(Dataset):
         splits: Iterable[str] = ("real", "aug"),
         flat: bool = False,
         crop_size: int | None = None,
+        aug_only_d4: bool = False,
     ) -> None:
         """If ``flat=True``, expects ``root/gray`` and ``root/mask`` directly
         (the layout of ``test/``). Otherwise expects the train layout
@@ -145,8 +158,12 @@ class MCEDDataset(Dataset):
             for split in self.splits:
                 if split not in ("real", "aug"):
                     raise ValueError(f"unknown split: {split!r}")
-                samples.extend(_list_pairs(
-                    root / "gray" / split, root / "mask" / split, split))
+                pairs = _list_pairs(
+                    root / "gray" / split, root / "mask" / split, split)
+                if split == "aug" and aug_only_d4:
+                    pairs = [p for p in pairs
+                             if _aug_tag(p.gray_path.stem) in D4_TAGS]
+                samples.extend(pairs)
         if not samples:
             raise RuntimeError(
                 f"no paired samples found under {root} for splits={self.splits}")
