@@ -36,7 +36,7 @@ from mced.loss import (
     segment_loss,
     segment_loss_touching,
 )
-from mced.model import TED, count_parameters
+from mced.model import TEED, count_parameters
 
 
 LOSS_CHOICES = ("pixel", "segment-count", "segment-extent")
@@ -91,7 +91,7 @@ def _loss_for(
 
 
 def _epoch(
-    model: TED,
+    model: TEED,
     loader: DataLoader,
     device: str,
     deep: bool,
@@ -316,9 +316,9 @@ def main() -> int:
         collate_fn=seg_collate) if test_ds is not None else None
 
     # ---------- model ----------
-    model = TED().to(args.device)
+    model = TEED().to(args.device)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
-    print(f"model: TED  params={count_parameters(model):,}  device={args.device}  "
+    print(f"model: TEED  params={count_parameters(model):,}  device={args.device}  "
           f"deep_supervision={args.deep}  lr={args.lr}  loss={args.loss}"
           f"{' (edge-pct-norm)' if (args.edge_pct_norm and args.loss == 'pixel') else (' (balanced)' if args.balanced else '')}"
           f"{f' edge_weight={args.edge_weight}' if (args.edge_weight != 1.0) else ''}"

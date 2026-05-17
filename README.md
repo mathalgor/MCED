@@ -177,7 +177,7 @@ rather than re-created.
 - [x] `mced-augment` CLI: D₄ (7 bit-exact) + 15° rotations (20 nearest), paired gray+mask
 - [x] `MCEDDataset`: 1-channel gray input + binary mask, edge=1 convention
 - [x] `mced.loss.pixel_loss`: pixel overshoot+undershoot (soft via sigmoid, L1-equivalent on binary target) + `hard_pixel_counts` for logging
-- [x] `mced.model.TED`: ported 1:1 from TEED, input stem 3→1 ch, 58,622 params
+- [x] `mced.model.TEED`: ported 1:1 from TEED, input stem 3→1 ch, 58,622 params
 - [x] `mced-train` CLI: end-to-end with deep supervision, checkpoints, JSON log
 - [x] segment-aware loss variants (`segment-count`, `segment-extent`), selectable via `mced-train --loss`
 - [x] `mced-infer` CLI: run trained model on a folder of RGB, write outlines (optional `--segment-postproc` for segment-coherent output)

@@ -33,15 +33,15 @@ import torch
 
 import mced
 from mced.loss import compute_segments
-from mced.model import TED
+from mced.model import TEED
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 PNG_PARAMS = [cv2.IMWRITE_PNG_COMPRESSION, 7]
 
 
-def _load_model(ckpt_path: Path, device: str) -> TED:
+def _load_model(ckpt_path: Path, device: str) -> TEED:
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-    model = TED().to(device)
+    model = TEED().to(device)
     state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
     model.load_state_dict(state)
     model.eval()

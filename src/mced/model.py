@@ -1,4 +1,4 @@
-"""TED — Tiny and Efficient Edge Detector, ported 1:1 from TEED-varia.
+"""TEED — Tiny and Efficient Edge Detector, ported 1:1 from TEED-varia.
 
 Architecture is **unchanged** from TEED (`TEED-varia/ted.py`); only the
 input stem channel count is set to 1 (multi-Canny gray map) instead of
@@ -124,7 +124,7 @@ class UpConvBlock(nn.Module):
 
 
 class DoubleFusion(nn.Module):
-    """TED fusion before the final edge map prediction."""
+    """TEED fusion before the final edge map prediction."""
     def __init__(self, in_ch, out_ch):
         super().__init__()
         self.DWconv1 = nn.Conv2d(in_ch, in_ch * 8, kernel_size=3,
@@ -142,7 +142,7 @@ class DoubleFusion(nn.Module):
 
 # --- the model ------------------------------------------------------------
 
-class TED(nn.Module):
+class TEED(nn.Module):
     """Tiny and Efficient Edge Detector — MCED variant (1-channel input)."""
 
     IN_CHANNELS = 1  # multi-Canny gray map, edges=1 / bg=0
@@ -204,8 +204,13 @@ def count_parameters(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
+# Backwards-compat alias: earlier versions exported the class as `TED`.
+# Existing checkpoints saved under the TED state-dict are still loadable.
+TED = TEED
+
+
 if __name__ == "__main__":
-    m = TED()
+    m = TEED()
     print(f"params: {count_parameters(m):,}")
     x = torch.rand(2, 1, 352, 352)
     outs = m(x)
