@@ -23,6 +23,10 @@ import sys
 from pathlib import Path
 
 import cv2
+import numpy as np
+import torch
+
+from mced.loss import compute_segments
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
 
@@ -42,6 +46,8 @@ def main() -> int:
             return 1
 
     total_edge = total_bg_in_gray = total_outside_gray = 0
+    seg_edge_count = seg_bg_count = 0
+    seg_edge_extent = seg_bg_extent = 0
     n_pairs = 0
     for gp in sorted(args.gray_dir.iterdir()):
         if not gp.is_file() or gp.suffix.lower() not in IMAGE_EXTS:
@@ -61,6 +67,28 @@ def main() -> int:
         total_bg_in_gray += int((in_gray & ~edge).sum())
         total_outside_gray += int((~in_gray).sum())
         n_pairs += 1
+
+        # Segment-level stats: per-segment classification by target_mean > 0.5.
+        gray01 = (255.0 - g.astype(np.float32)) / 255.0
+        target01 = (255.0 - m.astype(np.float32)) / 255.0
+        labels_t, sizes_t, extents_t = compute_segments(torch.from_numpy(gray01))
+        labels = labels_t.numpy()
+        sizes = sizes_t.numpy()
+        extents = extents_t.numpy()
+        N = int(sizes.size)
+        if N > 0:
+            flat_l = labels.ravel()
+            flat_t = target01.ravel()
+            mask_seg = flat_l > 0
+            idx = flat_l[mask_seg] - 1
+            sums = np.bincount(idx, weights=flat_t[mask_seg], minlength=N)
+            counts = np.bincount(idx, minlength=N).astype(np.float32)
+            tmeans = sums / np.maximum(counts, 1)
+            is_edge_seg = tmeans > 0.5
+            seg_edge_count += int(sizes[is_edge_seg].sum())
+            seg_bg_count += int(sizes[~is_edge_seg].sum())
+            seg_edge_extent += int(extents[is_edge_seg].sum())
+            seg_bg_extent += int(extents[~is_edge_seg].sum())
 
     if n_pairs == 0:
         print("no matched (gray, mask) pairs found", file=sys.stderr)
@@ -86,10 +114,29 @@ def main() -> int:
     print(f"edge / in-gray (gated view):  {edge_frac_in_gray:.3f}")
     print(f"edge / full-image (no gate):  {edge_frac_full:.4f}")
     print()
-    print(f"natural edge_weight (= e/bg inside gray): {natural_ew:.3f}")
-    print(f"suggested sweep for --gate-by-gray:       "
+    print("--- pixel loss with --gate-by-gray ---")
+    print(f"  natural edge_weight (e/bg pixels in gray): {natural_ew:.3f}")
+    print(f"  suggested sweep: "
           f"{suggested_low:.2f}, {(suggested_low+suggested_high)/2:.2f}, "
           f"{suggested_high:.2f}")
+
+    print()
+    print("--- segment-count balanced ---")
+    if seg_bg_count > 0:
+        sc_ew = seg_edge_count / seg_bg_count
+        print(f"  natural edge_weight (sum_sizes_edge / sum_sizes_bg): {sc_ew:.3f}")
+        print(f"  suggested sweep: {sc_ew:.2f}, {sc_ew*1.3:.2f}, {sc_ew*1.6:.2f}")
+    else:
+        print("  no bg segments — every gray segment is selected as edge")
+
+    print()
+    print("--- segment-extent balanced ---")
+    if seg_bg_extent > 0:
+        se_ew = seg_edge_extent / seg_bg_extent
+        print(f"  natural edge_weight (sum_extents_edge / sum_extents_bg): {se_ew:.3f}")
+        print(f"  suggested sweep: {se_ew:.2f}, {se_ew*1.3:.2f}, {se_ew*1.6:.2f}")
+    else:
+        print("  no bg segments — every gray segment is selected as edge")
     return 0
 
 
