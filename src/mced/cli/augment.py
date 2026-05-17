@@ -126,8 +126,11 @@ def main() -> int:
         return 1
 
     ok = skip = fail = 0
+    n_pairs = len(paired)
+    n_tx = len(TRANSFORMS)
     t0 = time.perf_counter()
-    for stem in paired:
+    for i, stem in enumerate(paired, 1):
+        t_pair = time.perf_counter()
         g = cv2.imread(str(gray_stems[stem]), cv2.IMREAD_GRAYSCALE)
         m = cv2.imread(str(mask_stems[stem]), cv2.IMREAD_GRAYSCALE)
         if g is None or m is None:
@@ -139,11 +142,13 @@ def main() -> int:
                   file=sys.stderr)
             fail += 1
             continue
+        pair_ok = pair_skip = 0
         for tag, fn in TRANSFORMS.items():
             gp = args.gray_aug / f"{stem}__{tag}.png"
             mp = args.mask_aug / f"{stem}__{tag}.png"
             if not args.overwrite and gp.exists() and mp.exists():
                 skip += 1
+                pair_skip += 1
                 continue
             ga = np.ascontiguousarray(fn(g))
             ma = np.ascontiguousarray(fn(m))
@@ -152,10 +157,15 @@ def main() -> int:
             if not cv2.imwrite(str(mp), ma, PNG_PARAMS):
                 print(f"[fail] write: {mp}", file=sys.stderr); fail += 1; continue
             ok += 1
+            pair_ok += 1
+        dt_pair = (time.perf_counter() - t_pair) * 1000
+        print(f"[{i}/{n_pairs}] {stem}  wrote={pair_ok}/{n_tx}"
+              + (f" skipped={pair_skip}" if pair_skip else "")
+              + f"  [{dt_pair:.0f} ms]", flush=True)
 
     dt = time.perf_counter() - t0
     print(f"Done. wrote={ok}  skipped={skip}  errors={fail}  "
-          f"pairs={len(paired)}  total={dt:.2f} s")
+          f"pairs={n_pairs}  total={dt:.2f} s")
     return 0 if fail == 0 else 2
 
 
