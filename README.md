@@ -172,11 +172,30 @@ rather than re-created.
 
 ## 6. Status
 
-- [ ] nanobind binding for `Canny` + `buildGrayMap`
-- [ ] script: `train/rgb` → `train/gray/real`
-- [ ] script: offline augmentations (`real` → `aug`) for gray + mask, paired
-- [ ] `dataset.py` adapted to 1-channel gray input + black-on-white mask
-- [ ] `loss2.py` replaced with pixel overshoot+undershoot loss
-- [ ] optional: segment-aware loss variant for comparison
-- [ ] `ted.py` input stem 3 → 1 ch, output head adjusted
-- [ ] end-to-end training run on the minimal dataset
+- [x] nanobind binding for `Canny` + `buildGrayMap` (bit-identical to C++ `toMultiCanny`)
+- [x] `mced-gen-gray` CLI: `train/rgb` → `train/gray/real`
+- [x] `mced-augment` CLI: D₄ (7 bit-exact) + 15° rotations (20 nearest), paired gray+mask
+- [x] `MCEDDataset`: 1-channel gray input + binary mask, edge=1 convention
+- [x] `mced.loss.pixel_loss`: pixel overshoot+undershoot (soft via sigmoid, L1-equivalent on binary target) + `hard_pixel_counts` for logging
+- [x] `mced.model.TED`: ported 1:1 from TEED, input stem 3→1 ch, 58,622 params
+- [x] `mced-train` CLI: end-to-end with deep supervision, checkpoints, JSON log
+- [ ] optional: segment-aware loss variant for comparison (in progress)
+- [ ] `mced-infer` CLI: run trained model on a folder of RGB, write outlines
+
+## 7. Quick start
+
+```bash
+# build + install
+pip install .
+
+# generate gray from RGB (both splits)
+mced-gen-gray <root>/train/rgb <root>/train/gray/real
+mced-gen-gray <root>/test/rgb  <root>/test/gray
+
+# offline augmentations (real → aug) for train only
+mced-augment <root>/train/gray/real <root>/train/mask/real \
+             <root>/train/gray/aug  <root>/train/mask/aug
+
+# train (writes best.pt, last.pt, log.json)
+mced-train --data-root <root> --out-dir ./ckpt --epochs 200
+```

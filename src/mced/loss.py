@@ -21,6 +21,8 @@ logging / monitoring).
 
 from __future__ import annotations
 
+import cv2
+import numpy as np
 import torch
 
 
@@ -65,6 +67,124 @@ def pixel_loss(
     if reduction == "none":
         return total, {"overshoot": overshoot, "undershoot": undershoot}
     raise ValueError(f"unknown reduction: {reduction!r}")
+
+
+# ============================================================================
+# Segment-aware loss (README §4.1)
+# ----------------------------------------------------------------------------
+# A "segment" is a 4-connected maximal component of pixels sharing the same
+# multi-Canny gray value. Background pixels (gray == 0 in the edge=1
+# convention, i.e. they were never written by the Canny sweep) are NOT
+# segments — they are excluded from the loss.
+#
+# For each segment we compute |mean(sigmoid(pred)) - mean(target)| and weight
+# either by pixel count (= average per-segment error) or by bbox extent
+# (= weight large/elongated segments more, regardless of their pixel mass).
+# The motivation for the extent variant: missing or hallucinating a long thin
+# line matters as much as missing a chunky one, even though it has fewer
+# pixels.
+# ============================================================================
+
+
+def compute_segments(
+    gray: torch.Tensor,
+    bg_thr: float = 1e-3,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """4-connected flood-fill on a single-channel gray tensor.
+
+    Args:
+        gray: ``(H, W)`` or ``(1, H, W)`` or ``(1, 1, H, W)`` float tensor
+            with values in ``[0, 1]`` (edge=1 convention from MCEDDataset).
+        bg_thr: pixels with ``gray <= bg_thr`` are treated as background.
+
+    Returns:
+        - ``segments``: ``(H, W)`` int64 tensor, 0 = background, 1..N =
+          segment IDs.
+        - ``sizes``: ``(N,)`` int64 tensor, pixel count per segment.
+        - ``extents``: ``(N,)`` int64 tensor, bbox area per segment.
+    """
+    g = gray.detach().cpu().numpy()
+    while g.ndim > 2:
+        g = g[0]
+    # Quantize back to uint8 so equal-value test is exact.
+    g_u8 = np.round(np.clip(g, 0.0, 1.0) * 255.0).astype(np.uint8)
+    bg_cutoff = int(round(bg_thr * 255.0))
+
+    labels = np.zeros(g_u8.shape, dtype=np.int32)
+    sizes: list[int] = []
+    extents: list[int] = []
+    next_id = 1
+    for v in np.unique(g_u8):
+        if int(v) <= bg_cutoff:
+            continue
+        mask_v = (g_u8 == v).astype(np.uint8)
+        n_cc, ll, stats, _ = cv2.connectedComponentsWithStats(
+            mask_v, connectivity=4)
+        for cc in range(1, n_cc):  # 0 = background of this mask
+            labels[ll == cc] = next_id
+            sizes.append(int(stats[cc, cv2.CC_STAT_AREA]))
+            extents.append(int(stats[cc, cv2.CC_STAT_WIDTH]) *
+                           int(stats[cc, cv2.CC_STAT_HEIGHT]))
+            next_id += 1
+
+    return (
+        torch.from_numpy(labels.astype(np.int64)),
+        torch.tensor(sizes, dtype=torch.int64),
+        torch.tensor(extents, dtype=torch.int64),
+    )
+
+
+def segment_loss(
+    pred_logits: torch.Tensor,
+    target: torch.Tensor,
+    segments: torch.Tensor,
+    weights: torch.Tensor,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Per-segment |mean(sigmoid(pred)) - mean(target)|, weighted.
+
+    Args:
+        pred_logits: ``(B, 1, H, W)`` raw logits.
+        target: same shape, values in ``[0, 1]``.
+        segments: ``(B, 1, H, W)`` or ``(H, W)`` int64, 0=bg, 1..N=segment ID
+            (same ID space for the whole batch — concatenate via
+            ``compute_segments`` per sample and offset if batching).
+        weights: ``(N,)`` float tensor, one weight per segment (e.g.
+            ``sizes`` for count-weighted, ``extents`` for extent-weighted).
+
+    Returns:
+        ``(loss, parts)`` with parts ``{'per_segment_err': (N,) tensor,
+        'mean_err': scalar (unweighted)}``.
+    """
+    if pred_logits.shape != target.shape:
+        raise ValueError(
+            f"shape mismatch: pred={tuple(pred_logits.shape)} "
+            f"target={tuple(target.shape)}")
+    device = pred_logits.device
+    s = torch.sigmoid(pred_logits).flatten()
+    t = target.flatten()
+    seg = segments.to(device).flatten()
+    w = weights.to(device).float()
+    N = int(w.numel())
+    if N == 0:
+        zero = torch.zeros((), device=device)
+        return zero, {"per_segment_err": torch.zeros(0, device=device),
+                      "mean_err": zero}
+
+    mask = seg > 0
+    idx = seg[mask] - 1  # 0..N-1
+    s_sel = s[mask]
+    t_sel = t[mask]
+
+    counts = torch.zeros(N, device=device).scatter_add(
+        0, idx, torch.ones_like(s_sel))
+    s_sum = torch.zeros(N, device=device).scatter_add(0, idx, s_sel)
+    t_sum = torch.zeros(N, device=device).scatter_add(0, idx, t_sel)
+    denom = counts.clamp_min(1.0)
+    err = (s_sum / denom - t_sum / denom).abs()
+
+    w_sum = w.sum().clamp_min(1.0)
+    loss = (err * w).sum() / w_sum
+    return loss, {"per_segment_err": err, "mean_err": err.mean()}
 
 
 @torch.no_grad()

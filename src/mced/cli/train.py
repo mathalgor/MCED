@@ -29,14 +29,31 @@ import torch
 from torch.utils.data import DataLoader
 
 from mced.dataset import MCEDDataset
-from mced.loss import hard_pixel_counts, pixel_loss
+from mced.loss import compute_segments, hard_pixel_counts, pixel_loss, segment_loss
 from mced.model import TED, count_parameters
 
 
-def _loss_for(outs: list[torch.Tensor], y: torch.Tensor, deep: bool) -> torch.Tensor:
+LOSS_CHOICES = ("pixel", "segment-count", "segment-extent")
+
+
+def _one_loss(
+    pred: torch.Tensor, y: torch.Tensor,
+    loss_type: str, seg_ctx: tuple | None,
+) -> torch.Tensor:
+    if loss_type == "pixel":
+        return pixel_loss(pred, y)[0]
+    segments, sizes, extents = seg_ctx
+    weights = sizes if loss_type == "segment-count" else extents
+    return segment_loss(pred, y, segments, weights.float())[0]
+
+
+def _loss_for(
+    outs: list[torch.Tensor], y: torch.Tensor, deep: bool,
+    loss_type: str, seg_ctx: tuple | None,
+) -> torch.Tensor:
     if deep:
-        return sum(pixel_loss(o, y)[0] for o in outs)
-    return pixel_loss(outs[-1], y)[0]
+        return sum(_one_loss(o, y, loss_type, seg_ctx) for o in outs)
+    return _one_loss(outs[-1], y, loss_type, seg_ctx)
 
 
 def _epoch(
@@ -45,18 +62,26 @@ def _epoch(
     device: str,
     deep: bool,
     opt: torch.optim.Optimizer | None,
+    loss_type: str,
 ) -> dict[str, float]:
     is_train = opt is not None
     model.train(is_train)
     n_loss = n_wrong = n_total = n_over = n_under = 0
     loss_sum = 0.0
+    needs_seg = loss_type != "pixel"
     ctx = torch.enable_grad() if is_train else torch.no_grad()
     with ctx:
         for batch in loader:
             x = batch["gray"].to(device, non_blocking=True)
             y = batch["mask"].to(device, non_blocking=True)
+            seg_ctx = None
+            if needs_seg:
+                # Segments come from the gray map; batch size is 1.
+                seg, sizes, extents = compute_segments(x[0, 0])
+                seg = seg.unsqueeze(0).unsqueeze(0).to(device)
+                seg_ctx = (seg, sizes.to(device), extents.to(device))
             outs = model(x)
-            loss = _loss_for(outs, y, deep)
+            loss = _loss_for(outs, y, deep, loss_type, seg_ctx)
             if is_train:
                 opt.zero_grad()
                 loss.backward()
@@ -94,6 +119,8 @@ def main() -> int:
                     help="(default) sum loss over all 4 multi-scale outputs")
     ap.add_argument("--no-deep-supervision", dest="deep", action="store_false",
                     help="optimise only the final fused output")
+    ap.add_argument("--loss", choices=LOSS_CHOICES, default="pixel",
+                    help="loss to optimise: pixel (default), segment-count, segment-extent")
     ap.add_argument("--save-every", type=int, default=10,
                     help="overwrite last.pt every N epochs (best.pt is saved on improvement)")
     ap.add_argument("--num-workers", type=int, default=0)
@@ -129,7 +156,7 @@ def main() -> int:
     model = TED().to(args.device)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     print(f"model: TED  params={count_parameters(model):,}  device={args.device}  "
-          f"deep_supervision={args.deep}  lr={args.lr}")
+          f"deep_supervision={args.deep}  lr={args.lr}  loss={args.loss}")
 
     # ---------- train loop ----------
     log: list[dict] = []
@@ -138,8 +165,8 @@ def main() -> int:
     try:
         for epoch in range(1, args.epochs + 1):
             t0 = time.perf_counter()
-            tr = _epoch(model, train_loader, args.device, args.deep, opt)
-            ev = _epoch(model, test_loader, args.device, args.deep, None) \
+            tr = _epoch(model, train_loader, args.device, args.deep, opt, args.loss)
+            ev = _epoch(model, test_loader, args.device, args.deep, None, args.loss) \
                 if test_loader is not None else None
             dt = time.perf_counter() - t0
 
