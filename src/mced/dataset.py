@@ -36,6 +36,28 @@ from torch.utils.data import Dataset
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
 
+# Keys whose per-sample tensors have variable length (one entry per
+# segment, segment count differs across samples) — must NOT be stacked
+# by the collate.
+RAGGED_KEYS = ("seg_sizes", "seg_extents", "seg_target_means")
+
+
+def seg_collate(batch: list[dict]) -> dict:
+    """Drop-in collate that batches fixed-shape tensors and keeps
+    variable-length per-segment vectors as plain Python lists. Train
+    can then loop those keys per-sample while model forward stays on
+    the full batch."""
+    out: dict = {}
+    for k in batch[0].keys():
+        values = [item[k] for item in batch]
+        if k in RAGGED_KEYS:
+            out[k] = values
+        elif isinstance(values[0], torch.Tensor):
+            out[k] = torch.stack(values, dim=0)
+        else:
+            out[k] = values
+    return out
+
 # Augmentation tags produced by mced-augment. D4 is bit-exact; the rN
 # variants are nearest-neighbour 15° rotations.
 D4_TAGS = frozenset({"r90", "r180", "r270", "flipH", "flipV", "trans", "atrans"})

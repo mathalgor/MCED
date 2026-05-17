@@ -28,7 +28,7 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
-from mced.dataset import MCEDDataset
+from mced.dataset import MCEDDataset, seg_collate
 from mced.loss import (
     compute_segments,
     hard_pixel_counts,
@@ -99,27 +99,42 @@ def _epoch(
         for batch in loader:
             x = batch["gray"].to(device, non_blocking=True)
             y = batch["mask"].to(device, non_blocking=True)
-            seg_ctx = None
-            touching_ctx = None
-            if needs_seg:
-                if "seg_labels" in batch:
-                    # Cache hit: use touching segments from disk.
-                    labels = batch["seg_labels"].to(device, non_blocking=True)
-                    target_means = batch["seg_target_means"][0].to(device)
-                    sizes = batch["seg_sizes"][0].to(device)
-                    extents = batch["seg_extents"][0].to(device)
-                    touching_ctx = (labels, target_means, sizes, extents)
-                else:
-                    # No cache: recompute on the (possibly cropped) gray.
-                    seg, sizes, extents = compute_segments(x[0, 0])
-                    seg = seg.unsqueeze(0).unsqueeze(0).to(device)
-                    seg_ctx = (seg, sizes.to(device), extents.to(device))
-            gray_mask = None
+            B = x.shape[0]
+
+            gray_mask_batch = None
             if loss_type == "pixel" and gate_by_gray:
-                gray_mask = (x > 0).to(x.dtype)
+                gray_mask_batch = (x > 0).to(x.dtype)
+
             outs = model(x)
-            loss = _loss_for(outs, y, deep, loss_type, seg_ctx, balanced,
-                             touching_ctx, gray_mask, edge_weight)
+
+            if needs_seg:
+                # Per-sample loss loop (ragged seg vectors). Forward stays
+                # batched; per-sample backward graphs are summed.
+                losses = []
+                cached = "seg_labels" in batch
+                for b in range(B):
+                    if cached:
+                        labels_b = batch["seg_labels"][b:b + 1].to(device)
+                        tmeans_b = batch["seg_target_means"][b].to(device)
+                        sizes_b = batch["seg_sizes"][b].to(device)
+                        extents_b = batch["seg_extents"][b].to(device)
+                        touching_b = (labels_b, tmeans_b, sizes_b, extents_b)
+                        seg_b = None
+                    else:
+                        seg_t, sizes_b, extents_b = compute_segments(x[b, 0])
+                        seg_t = seg_t.unsqueeze(0).unsqueeze(0).to(device)
+                        seg_b = (seg_t, sizes_b.to(device), extents_b.to(device))
+                        touching_b = None
+                    outs_b = [o[b:b + 1] for o in outs]
+                    y_b = y[b:b + 1]
+                    losses.append(_loss_for(
+                        outs_b, y_b, deep, loss_type, seg_b, balanced,
+                        touching_b, None, edge_weight))
+                loss = sum(losses) / B
+            else:
+                loss = _loss_for(outs, y, deep, loss_type, None, balanced,
+                                 None, gray_mask_batch, edge_weight)
+
             if is_train:
                 opt.zero_grad()
                 loss.backward()
@@ -210,10 +225,9 @@ def main() -> int:
         print(f"--crop-size=0 requires --batch-size=1; forcing batch_size=1",
               file=sys.stderr)
         args.batch_size = 1
-    if args.loss != "pixel" and args.batch_size != 1:
-        print(f"--loss={args.loss} (segment-aware) requires --batch-size=1; "
-              f"forcing batch_size=1", file=sys.stderr)
-        args.batch_size = 1
+    # Segment-aware losses use ragged per-sample seg vectors; loss is
+    # computed per-sample inside the batch loop, but model forward stays
+    # batched.
 
     torch.manual_seed(args.seed)
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -245,10 +259,12 @@ def main() -> int:
         train_ds, batch_size=args.batch_size, shuffle=True,
         num_workers=args.num_workers,
         pin_memory=(args.device == "cuda"),
-        persistent_workers=(args.num_workers > 0))
+        persistent_workers=(args.num_workers > 0),
+        collate_fn=seg_collate)
     test_loader = DataLoader(
         test_ds, batch_size=1, shuffle=False, num_workers=args.num_workers,
-        pin_memory=(args.device == "cuda")) if test_ds is not None else None
+        pin_memory=(args.device == "cuda"),
+        collate_fn=seg_collate) if test_ds is not None else None
 
     # ---------- model ----------
     model = TED().to(args.device)
