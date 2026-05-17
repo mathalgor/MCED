@@ -1,0 +1,213 @@
+"""TED — Tiny and Efficient Edge Detector, ported 1:1 from TEED-varia.
+
+Architecture is **unchanged** from TEED (`TEED-varia/ted.py`); only the
+input stem channel count is set to 1 (multi-Canny gray map) instead of
+3 (RGB). The output is still TEED's list of multi-scale predictions:
+three side outputs from blocks 1/2/3 and one fused output (`DoubleFusion`).
+Each output is a single-channel logit map, same H x W as the input.
+
+In MCED we drop TEED's tracing/tolerance loss and use the pixel
+overshoot+undershoot loss from `mced.loss`; see README §4. The
+optimisation can use only the final fused output or sum the loss over
+all four (deep supervision) — both are supported by simply iterating
+over the returned list.
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+# --- Smish activation -------------------------------------------------------
+# x * tanh(ln(1 + sigmoid(x)))
+# (Wang et al., "Smish: A Novel Activation Function for Deep Learning
+#  Methods", Electronics 11.4, 2022.)
+
+@torch.jit.script
+def _smish(x: torch.Tensor) -> torch.Tensor:
+    return x * torch.tanh(torch.log(1.0 + torch.sigmoid(x)))
+
+
+class Smish(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return _smish(x)
+
+
+# --- weight init -----------------------------------------------------------
+
+def weight_init(m: nn.Module) -> None:
+    if isinstance(m, (nn.Conv2d, nn.ConvTranspose2d)):
+        nn.init.xavier_normal_(m.weight, gain=1.0)
+        if m.bias is not None:
+            nn.init.zeros_(m.bias)
+
+
+# --- building blocks (verbatim from TEED) ----------------------------------
+
+class DoubleConvBlock(nn.Module):
+    def __init__(self, in_features, mid_features, out_features=None,
+                 stride=1, use_act=True):
+        super().__init__()
+        self.use_act = use_act
+        if out_features is None:
+            out_features = mid_features
+        self.conv1 = nn.Conv2d(in_features, mid_features, 3, padding=1, stride=stride)
+        self.conv2 = nn.Conv2d(mid_features, out_features, 3, padding=1)
+        self.smish = Smish()
+
+    def forward(self, x):
+        x = self.smish(self.conv1(x))
+        x = self.conv2(x)
+        if self.use_act:
+            x = self.smish(x)
+        return x
+
+
+class SingleConvBlock(nn.Module):
+    def __init__(self, in_features, out_features, stride, use_ac=False):
+        super().__init__()
+        self.use_ac = use_ac
+        self.conv = nn.Conv2d(in_features, out_features, 1, stride=stride, bias=True)
+        if use_ac:
+            self.smish = Smish()
+
+    def forward(self, x):
+        x = self.conv(x)
+        return self.smish(x) if self.use_ac else x
+
+
+class _DenseLayer(nn.Sequential):
+    def __init__(self, input_features, out_features):
+        super().__init__()
+        self.add_module('conv1', nn.Conv2d(input_features, out_features,
+                                           kernel_size=3, stride=1, padding=2, bias=True))
+        self.add_module('smish1', Smish())
+        self.add_module('conv2', nn.Conv2d(out_features, out_features,
+                                           kernel_size=3, stride=1, bias=True))
+
+    def forward(self, x):
+        x1, x2 = x
+        new_features = super().forward(_smish(x1))
+        return 0.5 * (new_features + x2), x2
+
+
+class _DenseBlock(nn.Sequential):
+    def __init__(self, num_layers, input_features, out_features):
+        super().__init__()
+        for i in range(num_layers):
+            layer = _DenseLayer(input_features, out_features)
+            self.add_module(f'denselayer{i + 1}', layer)
+            input_features = out_features
+
+
+class UpConvBlock(nn.Module):
+    def __init__(self, in_features, up_scale):
+        super().__init__()
+        self.constant_features = 16
+        all_pads = [0, 0, 1, 3, 7]
+        layers = []
+        for i in range(up_scale):
+            kernel_size = 2 ** up_scale
+            pad = all_pads[up_scale]
+            out_features = 1 if i == up_scale - 1 else self.constant_features
+            layers.append(nn.Conv2d(in_features, out_features, 1))
+            layers.append(Smish())
+            layers.append(nn.ConvTranspose2d(out_features, out_features,
+                                             kernel_size, stride=2, padding=pad))
+            in_features = out_features
+        self.features = nn.Sequential(*layers)
+
+    def forward(self, x):
+        return self.features(x)
+
+
+class DoubleFusion(nn.Module):
+    """TED fusion before the final edge map prediction."""
+    def __init__(self, in_ch, out_ch):
+        super().__init__()
+        self.DWconv1 = nn.Conv2d(in_ch, in_ch * 8, kernel_size=3,
+                                 stride=1, padding=1, groups=in_ch)
+        self.PSconv1 = nn.PixelShuffle(1)
+        self.DWconv2 = nn.Conv2d(24, 24, kernel_size=3,
+                                 stride=1, padding=1, groups=24)
+        self.AF = Smish()
+
+    def forward(self, x):
+        attn = self.PSconv1(self.DWconv1(self.AF(x)))
+        attn2 = self.PSconv1(self.DWconv2(self.AF(attn)))
+        return _smish(((attn2 + attn).sum(1)).unsqueeze(1))
+
+
+# --- the model ------------------------------------------------------------
+
+class TED(nn.Module):
+    """Tiny and Efficient Edge Detector — MCED variant (1-channel input)."""
+
+    IN_CHANNELS = 1  # multi-Canny gray map, edges=1 / bg=0
+
+    def __init__(self):
+        super().__init__()
+        self.block_1 = DoubleConvBlock(self.IN_CHANNELS, 16, 16, stride=2)
+        self.block_2 = DoubleConvBlock(16, 32, use_act=False)
+        self.dblock_3 = _DenseBlock(1, 32, 48)
+
+        self.maxpool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+
+        self.side_1 = SingleConvBlock(16, 32, 2)
+        self.pre_dense_3 = SingleConvBlock(32, 48, 1)
+
+        self.up_block_1 = UpConvBlock(16, 1)
+        self.up_block_2 = UpConvBlock(32, 1)
+        self.up_block_3 = UpConvBlock(48, 2)
+
+        self.block_cat = DoubleFusion(3, 3)
+
+        self.apply(weight_init)
+
+    @staticmethod
+    def _slice(t, hw):
+        h, w = hw
+        if t.shape[-1] != w or t.shape[-2] != h:
+            return F.interpolate(t, size=(h, w), mode='bicubic', align_corners=False)
+        return t
+
+    def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
+        """Returns four single-channel logit maps (same H, W as input):
+        [side_1, side_2, side_3, fused]. The fused map is the final
+        prediction; the side maps are for optional deep supervision."""
+        assert x.ndim == 4, x.shape
+        h, w = x.shape[-2], x.shape[-1]
+
+        block_1 = self.block_1(x)
+        block_1_side = self.side_1(block_1)
+
+        block_2 = self.block_2(block_1)
+        block_2_down = self.maxpool(block_2)
+        block_2_add = block_2_down + block_1_side
+
+        block_3_pre_dense = self.pre_dense_3(block_2_down)
+        block_3, _ = self.dblock_3([block_2_add, block_3_pre_dense])
+
+        out_1 = self._slice(self.up_block_1(block_1), (h, w))
+        out_2 = self._slice(self.up_block_2(block_2), (h, w))
+        out_3 = self._slice(self.up_block_3(block_3), (h, w))
+
+        results = [out_1, out_2, out_3]
+        fused = self.block_cat(torch.cat(results, dim=1))
+        results.append(self._slice(fused, (h, w)))
+        return results
+
+
+def count_parameters(model: nn.Module) -> int:
+    return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+
+if __name__ == "__main__":
+    m = TED()
+    print(f"params: {count_parameters(m):,}")
+    x = torch.rand(2, 1, 352, 352)
+    outs = m(x)
+    for i, o in enumerate(outs):
+        print(f"  out[{i}]: {tuple(o.shape)}")
