@@ -34,6 +34,7 @@ def pixel_loss(
     mask: torch.Tensor | None = None,
     edge_weight: float = 1.0,
     edge_pct_norm: bool = False,
+    gray_strength: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Differentiable overshoot+undershoot loss.
 
@@ -55,6 +56,14 @@ def pixel_loss(
             ``--gate-by-gray`` in training so the loss is only computed
             inside multi-Canny segments — matches what
             ``mced-infer --segment-postproc`` does at inference.
+        gray_strength: optional same-shape tensor in [0, 1] with the
+            multi-Canny edge strength of each pixel (= dataset gray
+            tensor). If provided, per-pixel weights are applied:
+            ``undershoot *= gray`` and ``overshoot *= (1 - gray)``. This
+            penalises missing strong edges and adding weak / out-of-gray
+            edges proportionally — model is allowed to be tentative on
+            strong edges (cheap to over-commit) and is hammered for
+            spamming the much-more-numerous weak segments.
         edge_pct_norm: if True, BOTH overshoot and undershoot are
             normalised by the edge-pixel count (N_edge), giving a loss
             in units of "% of target edge size". Naturally penalises
@@ -86,25 +95,49 @@ def pixel_loss(
     else:
         m = None
 
-    if edge_pct_norm:
-        # Both terms normalised by the edge-pixel count. Symmetric in
-        # "% of target": 1.0 of overshoot = exceeding target by 100%.
-        keep = 1.0 if m is None else m
-        edge_count = (target * keep).sum().clamp_min(1.0) \
+    # Strength weighting: rescale per-pixel error by edge strength so
+    # weak/out-of-gray overshoot is much worse than strong-edge overshoot,
+    # and missing a strong edge is much worse than missing a weak one.
+    over_pw = None  # per-pixel overshoot weight; None means uniform 1
+    under_pw = None
+    if gray_strength is not None:
+        if gray_strength.shape != pred_logits.shape:
+            raise ValueError(
+                f"gray_strength shape {tuple(gray_strength.shape)} != "
+                f"pred shape {tuple(pred_logits.shape)}")
+        g = gray_strength.clamp(0.0, 1.0)
+        over_pw = (1.0 - g)
+        under_pw = g
+        overshoot = overshoot * over_pw
+        undershoot = undershoot * under_pw
+
+    keep = 1.0 if m is None else m
+    # Weighted "edge-mass" and "bg-mass" — collapse to plain counts when
+    # no strength weighting is in play, so existing behaviour is preserved.
+    if over_pw is None:
+        bg_mass = ((1.0 - target) * keep).sum().clamp_min(1.0) \
+            if m is not None else (1.0 - target).sum().clamp_min(1.0)
+    else:
+        bg_mass = ((1.0 - target) * over_pw * keep).sum().clamp_min(1.0) \
+            if m is not None else ((1.0 - target) * over_pw).sum().clamp_min(1.0)
+    if under_pw is None:
+        edge_mass = (target * keep).sum().clamp_min(1.0) \
             if m is not None else target.sum().clamp_min(1.0)
-        over_v = overshoot.sum() / edge_count
-        under_v = undershoot.sum() / edge_count
+    else:
+        edge_mass = (target * under_pw * keep).sum().clamp_min(1.0) \
+            if m is not None else (target * under_pw).sum().clamp_min(1.0)
+
+    if edge_pct_norm:
+        # Both terms normalised by the edge-mass. Symmetric in "% of
+        # target": 1.0 of overshoot = exceeding target by 100%.
+        over_v = overshoot.sum() / edge_mass
+        under_v = undershoot.sum() / edge_mass
         return over_v + edge_weight * under_v, {
             "overshoot": over_v, "undershoot": under_v}
 
     if balanced:
-        keep = 1.0 if m is None else m
-        bg_count = ((1.0 - target) * keep).sum().clamp_min(1.0) \
-            if m is not None else (1.0 - target).sum().clamp_min(1.0)
-        edge_count = (target * keep).sum().clamp_min(1.0) \
-            if m is not None else target.sum().clamp_min(1.0)
-        over_v = overshoot.sum() / bg_count
-        under_v = undershoot.sum() / edge_count
+        over_v = overshoot.sum() / bg_mass
+        under_v = undershoot.sum() / edge_mass
         return over_v + edge_weight * under_v, {
             "overshoot": over_v, "undershoot": under_v}
 
