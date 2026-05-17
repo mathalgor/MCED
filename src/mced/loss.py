@@ -126,8 +126,8 @@ def compute_segments(
     bg_cutoff = int(round(bg_thr * 255.0))
 
     labels = np.zeros(g_u8.shape, dtype=np.int32)
-    sizes: list[int] = []
-    extents: list[int] = []
+    sizes_arrs: list[np.ndarray] = []
+    extents_arrs: list[np.ndarray] = []
     next_id = 1
     for v in np.unique(g_u8):
         if int(v) <= bg_cutoff:
@@ -135,17 +135,30 @@ def compute_segments(
         mask_v = (g_u8 == v).astype(np.uint8)
         n_cc, ll, stats, _ = cv2.connectedComponentsWithStats(
             mask_v, connectivity=4)
-        for cc in range(1, n_cc):  # 0 = background of this mask
-            labels[ll == cc] = next_id
-            sizes.append(int(stats[cc, cv2.CC_STAT_AREA]))
-            extents.append(int(stats[cc, cv2.CC_STAT_WIDTH]) *
-                           int(stats[cc, cv2.CC_STAT_HEIGHT]))
-            next_id += 1
+        if n_cc <= 1:
+            continue
+        # Vectorised: shift all CC labels (1..n_cc-1) by (next_id - 1) and
+        # paste in one masked assignment. The inner per-CC Python loop was
+        # O(unique_values * num_cc * H * W) and dominated runtime on large
+        # multi-Canny maps; this is O(H * W) per value instead.
+        nz = ll > 0
+        labels[nz] = ll[nz] + (next_id - 1)
+        sizes_arrs.append(stats[1:n_cc, cv2.CC_STAT_AREA])
+        extents_arrs.append(stats[1:n_cc, cv2.CC_STAT_WIDTH] *
+                            stats[1:n_cc, cv2.CC_STAT_HEIGHT])
+        next_id += n_cc - 1
+
+    if sizes_arrs:
+        sizes = np.concatenate(sizes_arrs).astype(np.int64)
+        extents = np.concatenate(extents_arrs).astype(np.int64)
+    else:
+        sizes = np.empty(0, dtype=np.int64)
+        extents = np.empty(0, dtype=np.int64)
 
     return (
         torch.from_numpy(labels.astype(np.int64)),
-        torch.tensor(sizes, dtype=torch.int64),
-        torch.tensor(extents, dtype=torch.int64),
+        torch.from_numpy(sizes),
+        torch.from_numpy(extents),
     )
 
 
