@@ -122,11 +122,13 @@ def main() -> int:
                     help="optimise only the final fused output")
     ap.add_argument("--loss", choices=LOSS_CHOICES, default="pixel",
                     help="loss to optimise: pixel (default), segment-count, segment-extent")
-    ap.add_argument("--balanced", action="store_true",
-                    help="(pixel loss only) normalise overshoot by N_bg and "
-                         "undershoot by N_edge so the two class terms are "
-                         "balanced — fixes the 'predict bg everywhere' "
-                         "collapse on edge-sparse images")
+    ap.add_argument("--balanced", dest="balanced", action="store_true", default=True,
+                    help="(default, pixel loss only) normalise overshoot by "
+                         "N_bg and undershoot by N_edge so the two class "
+                         "terms contribute equally")
+    ap.add_argument("--unbalanced", dest="balanced", action="store_false",
+                    help="raw overshoot+undershoot sum — collapses to "
+                         "'predict bg everywhere' on edge-sparse images")
     ap.add_argument("--save-every", type=int, default=10,
                     help="overwrite last.pt every N epochs (best.pt is saved on improvement)")
     ap.add_argument("--num-workers", type=int, default=0)
