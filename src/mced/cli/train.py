@@ -38,10 +38,10 @@ LOSS_CHOICES = ("pixel", "segment-count", "segment-extent")
 
 def _one_loss(
     pred: torch.Tensor, y: torch.Tensor,
-    loss_type: str, seg_ctx: tuple | None,
+    loss_type: str, seg_ctx: tuple | None, balanced: bool,
 ) -> torch.Tensor:
     if loss_type == "pixel":
-        return pixel_loss(pred, y)[0]
+        return pixel_loss(pred, y, balanced=balanced)[0]
     segments, sizes, extents = seg_ctx
     weights = sizes if loss_type == "segment-count" else extents
     return segment_loss(pred, y, segments, weights.float())[0]
@@ -49,11 +49,11 @@ def _one_loss(
 
 def _loss_for(
     outs: list[torch.Tensor], y: torch.Tensor, deep: bool,
-    loss_type: str, seg_ctx: tuple | None,
+    loss_type: str, seg_ctx: tuple | None, balanced: bool,
 ) -> torch.Tensor:
     if deep:
-        return sum(_one_loss(o, y, loss_type, seg_ctx) for o in outs)
-    return _one_loss(outs[-1], y, loss_type, seg_ctx)
+        return sum(_one_loss(o, y, loss_type, seg_ctx, balanced) for o in outs)
+    return _one_loss(outs[-1], y, loss_type, seg_ctx, balanced)
 
 
 def _epoch(
@@ -63,6 +63,7 @@ def _epoch(
     deep: bool,
     opt: torch.optim.Optimizer | None,
     loss_type: str,
+    balanced: bool,
 ) -> dict[str, float]:
     is_train = opt is not None
     model.train(is_train)
@@ -81,7 +82,7 @@ def _epoch(
                 seg = seg.unsqueeze(0).unsqueeze(0).to(device)
                 seg_ctx = (seg, sizes.to(device), extents.to(device))
             outs = model(x)
-            loss = _loss_for(outs, y, deep, loss_type, seg_ctx)
+            loss = _loss_for(outs, y, deep, loss_type, seg_ctx, balanced)
             if is_train:
                 opt.zero_grad()
                 loss.backward()
@@ -121,6 +122,11 @@ def main() -> int:
                     help="optimise only the final fused output")
     ap.add_argument("--loss", choices=LOSS_CHOICES, default="pixel",
                     help="loss to optimise: pixel (default), segment-count, segment-extent")
+    ap.add_argument("--balanced", action="store_true",
+                    help="(pixel loss only) normalise overshoot by N_bg and "
+                         "undershoot by N_edge so the two class terms are "
+                         "balanced — fixes the 'predict bg everywhere' "
+                         "collapse on edge-sparse images")
     ap.add_argument("--save-every", type=int, default=10,
                     help="overwrite last.pt every N epochs (best.pt is saved on improvement)")
     ap.add_argument("--num-workers", type=int, default=0)
@@ -156,7 +162,8 @@ def main() -> int:
     model = TED().to(args.device)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     print(f"model: TED  params={count_parameters(model):,}  device={args.device}  "
-          f"deep_supervision={args.deep}  lr={args.lr}  loss={args.loss}")
+          f"deep_supervision={args.deep}  lr={args.lr}  loss={args.loss}"
+          f"{' (balanced)' if args.balanced else ''}")
 
     # ---------- train loop ----------
     log: list[dict] = []
@@ -165,8 +172,10 @@ def main() -> int:
     try:
         for epoch in range(1, args.epochs + 1):
             t0 = time.perf_counter()
-            tr = _epoch(model, train_loader, args.device, args.deep, opt, args.loss)
-            ev = _epoch(model, test_loader, args.device, args.deep, None, args.loss) \
+            tr = _epoch(model, train_loader, args.device, args.deep, opt,
+                        args.loss, args.balanced)
+            ev = _epoch(model, test_loader, args.device, args.deep, None,
+                        args.loss, args.balanced) \
                 if test_loader is not None else None
             dt = time.perf_counter() - t0
 

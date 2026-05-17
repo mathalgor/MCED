@@ -30,6 +30,7 @@ def pixel_loss(
     pred_logits: torch.Tensor,
     target: torch.Tensor,
     reduction: str = "mean",
+    balanced: bool = False,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Differentiable overshoot+undershoot loss.
 
@@ -38,7 +39,14 @@ def pixel_loss(
         target: same shape as `pred_logits`, values in [0, 1] (binary edge
             masks are the typical use; soft targets work but the
             decomposition is only L1-equivalent when target ∈ {0, 1}).
-        reduction: ``"mean"`` (default), ``"sum"`` or ``"none"``.
+        reduction: ``"mean"`` (default), ``"sum"`` or ``"none"``. Ignored
+            when ``balanced=True`` (always reduced to per-class means).
+        balanced: if True, normalise overshoot by the number of background
+            pixels and undershoot by the number of edge pixels. This makes
+            the two terms class-balanced and removes the bias that makes
+            the model collapse to "predict background everywhere" on
+            edge-sparse images (typical: edges are 1–5% of pixels).
+            Standard in HED / RCF / BDCN / TEED.
 
     Returns:
         ``(loss, parts)`` where ``parts`` is ``{'overshoot': ..., 'undershoot': ...}``
@@ -52,8 +60,15 @@ def pixel_loss(
     s = torch.sigmoid(pred_logits)
     overshoot = s * (1.0 - target)
     undershoot = (1.0 - s) * target
-    total = overshoot + undershoot
 
+    if balanced:
+        bg_count = (1.0 - target).sum().clamp_min(1.0)
+        edge_count = target.sum().clamp_min(1.0)
+        over_v = overshoot.sum() / bg_count
+        under_v = undershoot.sum() / edge_count
+        return over_v + under_v, {"overshoot": over_v, "undershoot": under_v}
+
+    total = overshoot + undershoot
     if reduction == "mean":
         return total.mean(), {
             "overshoot": overshoot.mean(),
