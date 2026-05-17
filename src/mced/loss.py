@@ -35,6 +35,7 @@ def pixel_loss(
     edge_weight: float = 1.0,
     edge_pct_norm: bool = False,
     gray_strength: torch.Tensor | None = None,
+    strength_shape: str = "linear",
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Differentiable overshoot+undershoot loss.
 
@@ -106,8 +107,19 @@ def pixel_loss(
                 f"gray_strength shape {tuple(gray_strength.shape)} != "
                 f"pred shape {tuple(pred_logits.shape)}")
         g = gray_strength.clamp(0.0, 1.0)
-        over_pw = (1.0 - g)
-        under_pw = g
+        if strength_shape == "linear":
+            over_pw = (1.0 - g)
+            under_pw = g
+        elif strength_shape == "inverse":
+            # Hyperbolic: differentiates strongly at low g for overshoot
+            # and at high g for undershoot. Floor caps the weight at
+            # 1/eps so bg (g=0) and the strongest possible edge (g=1)
+            # don't blow up — eps=0.05 gives a max weight of 20.
+            eps = 0.05
+            over_pw = 1.0 / (g + eps)
+            under_pw = 1.0 / (1.0 - g + eps)
+        else:
+            raise ValueError(f"unknown strength_shape: {strength_shape!r}")
         overshoot = overshoot * over_pw
         undershoot = undershoot * under_pw
 
