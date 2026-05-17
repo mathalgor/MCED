@@ -12,7 +12,11 @@ description = "Multi-Canny Edge Detector — training pipeline and C++ multi-Can
 requires-python = ">=3.9"
 dependencies = [
     "numpy>=1.24",
+    "opencv-python>=4.8",
 ]
+
+[project.scripts]
+mced-gen-gray = "mced.cli.gen_gray:main"
 
 [tool.scikit-build]
 minimum-version = "0.8"
