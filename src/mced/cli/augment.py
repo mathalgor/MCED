@@ -1,33 +1,40 @@
 #!/usr/bin/env python3
-"""Generate offline geometric augmentations for paired (gray, mask) images.
+"""Generate offline geometric augmentations for gray and/or mask images.
 
-For each filename present in BOTH <gray_real> and <mask_real> we write:
-
+For each input file we write 27 augmented variants:
   * the 7 non-identity elements of the dihedral group D4 — bit-exact, no
     interpolation: r90, r180, r270, flipH, flipV, trans, atrans
   * 20 nearest-neighbour rotations at multiples of 15 degrees, skipping
     the three already covered by D4 (90/180/270): r15, r30, ..., r345
 
-Why nearest on BOTH gray and mask: with the same operator on both members
-of the pair, every gray pixel that corresponded to a mask pixel before
-the rotation still does after. Multi-Canny re-detection on the rotated
-RGB would not give that guarantee (Sobel+NMS on a rotated grid can move
-edges by 1-2 pixels), and our loss has no tolerance band.
+Why nearest interpolation: applied identically to gray and mask it keeps
+every pixel pair aligned, which matters because our loss has no
+tolerance band. Multi-Canny re-detection on the rotated RGB would not
+give that guarantee (Sobel+NMS on a rotated grid can move edges by 1-2
+pixels).
 
 The identity element is NOT written: the original already lives in real/.
-Output filenames: ``<stem>__<tag>.png``, e.g. ``cat__r90.png``,
-``cat__r15.png``, ``cat__flipH.png``.
+Output filenames: ``<stem>__<tag>.png``, e.g. ``cat__r90.png``.
 
-Usage:
+Usage (both sides):
 
-    mced-augment <gray_real> <mask_real> <gray_aug> <mask_aug>
+    mced-augment --gray <gray_real> <gray_aug> --mask <mask_real> <mask_aug>
+
+Usage (mask only, e.g. when refreshing masks for already-augmented grays):
+
+    mced-augment --mask <mask_real> <mask_aug>
+
+Other options: ``--jobs N`` for multi-core, ``--overwrite`` to replace
+existing files (default: skip).
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable
 
@@ -93,80 +100,104 @@ def list_stems(d: Path) -> dict[str, Path]:
     return out
 
 
+def _process_one_side(
+    args_tuple: tuple[str, str, str, bool],
+) -> tuple[str, int, int, int, float]:
+    """Worker: augment one source file into ``out_dir``.
+    Returns (stem, wrote, skipped, failed, dt_ms)."""
+    src_path, out_dir, stem, overwrite = args_tuple
+    t0 = time.perf_counter()
+    img = cv2.imread(src_path, cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        return (stem, 0, 0, 1, (time.perf_counter() - t0) * 1000)
+    wrote = skipped = failed = 0
+    for tag, fn in TRANSFORMS.items():
+        out_path = Path(out_dir) / f"{stem}__{tag}.png"
+        if not overwrite and out_path.exists():
+            skipped += 1
+            continue
+        arr = np.ascontiguousarray(fn(img))
+        if not cv2.imwrite(str(out_path), arr, PNG_PARAMS):
+            failed += 1
+            continue
+        wrote += 1
+    return (stem, wrote, skipped, failed, (time.perf_counter() - t0) * 1000)
+
+
+def _run_side(
+    label: str, real_dir: Path, aug_dir: Path, overwrite: bool, jobs: int,
+) -> tuple[int, int, int]:
+    stems = list_stems(real_dir)
+    if not stems:
+        print(f"[{label}] no source files in {real_dir}", file=sys.stderr)
+        return (0, 0, 1)
+    aug_dir.mkdir(parents=True, exist_ok=True)
+    n = len(stems)
+    n_tx = len(TRANSFORMS)
+    work = [(str(stems[s]), str(aug_dir), s, overwrite) for s in sorted(stems)]
+
+    wrote = skipped = failed = 0
+    t0 = time.perf_counter()
+    if jobs <= 1:
+        for i, item in enumerate(work, 1):
+            stem, w, s, f, dt = _process_one_side(item)
+            wrote += w; skipped += s; failed += f
+            print(f"[{label}][{i}/{n}] {stem}  wrote={w}/{n_tx}"
+                  + (f" skipped={s}" if s else "")
+                  + (f" failed={f}" if f else "")
+                  + f"  [{dt:.0f} ms]", flush=True)
+    else:
+        with ProcessPoolExecutor(max_workers=jobs) as ex:
+            futs = {ex.submit(_process_one_side, item): i + 1
+                    for i, item in enumerate(work)}
+            done = 0
+            for fut in as_completed(futs):
+                done += 1
+                stem, w, s, f, dt = fut.result()
+                wrote += w; skipped += s; failed += f
+                print(f"[{label}][{done}/{n}] {stem}  wrote={w}/{n_tx}"
+                      + (f" skipped={s}" if s else "")
+                      + (f" failed={f}" if f else "")
+                      + f"  [{dt:.0f} ms]", flush=True)
+    dt = time.perf_counter() - t0
+    print(f"[{label}] Done. wrote={wrote}  skipped={skipped}  errors={failed}  "
+          f"sources={n}  total={dt:.2f} s")
+    return (wrote, skipped, failed)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("gray_real", type=Path)
-    ap.add_argument("mask_real", type=Path)
-    ap.add_argument("gray_aug",  type=Path)
-    ap.add_argument("mask_aug",  type=Path)
+    ap.add_argument("--gray", nargs=2, metavar=("REAL", "AUG"), type=Path,
+                    help="paths for gray side: <real_dir> <aug_dir>")
+    ap.add_argument("--mask", nargs=2, metavar=("REAL", "AUG"), type=Path,
+                    help="paths for mask side: <real_dir> <aug_dir>")
+    ap.add_argument("--jobs", type=int,
+                    default=min(8, os.cpu_count() or 1),
+                    help="parallel worker processes (default: min(8, cpu_count))")
     ap.add_argument("--overwrite", action="store_true",
                     help="overwrite existing files in aug dirs (default: skip)")
     args = ap.parse_args()
 
-    for d in (args.gray_real, args.mask_real):
-        if not d.is_dir():
-            print(f"not a directory: {d}", file=sys.stderr)
+    if not args.gray and not args.mask:
+        ap.error("specify at least one of --gray REAL AUG or --mask REAL AUG")
+
+    overall_fail = 0
+    if args.gray:
+        gr, ga = args.gray
+        if not gr.is_dir():
+            print(f"--gray real dir does not exist: {gr}", file=sys.stderr)
             return 1
-    args.gray_aug.mkdir(parents=True, exist_ok=True)
-    args.mask_aug.mkdir(parents=True, exist_ok=True)
+        _, _, f = _run_side("gray", gr, ga, args.overwrite, args.jobs)
+        overall_fail += f
+    if args.mask:
+        mr, ma = args.mask
+        if not mr.is_dir():
+            print(f"--mask real dir does not exist: {mr}", file=sys.stderr)
+            return 1
+        _, _, f = _run_side("mask", mr, ma, args.overwrite, args.jobs)
+        overall_fail += f
 
-    gray_stems = list_stems(args.gray_real)
-    mask_stems = list_stems(args.mask_real)
-    paired = sorted(set(gray_stems) & set(mask_stems))
-    only_gray = sorted(set(gray_stems) - set(mask_stems))
-    only_mask = sorted(set(mask_stems) - set(gray_stems))
-    if only_gray:
-        print(f"[warn] {len(only_gray)} gray without mask: {only_gray[:5]}...",
-              file=sys.stderr)
-    if only_mask:
-        print(f"[warn] {len(only_mask)} mask without gray: {only_mask[:5]}...",
-              file=sys.stderr)
-    if not paired:
-        print("no paired files found", file=sys.stderr)
-        return 1
-
-    ok = skip = fail = 0
-    n_pairs = len(paired)
-    n_tx = len(TRANSFORMS)
-    t0 = time.perf_counter()
-    for i, stem in enumerate(paired, 1):
-        t_pair = time.perf_counter()
-        g = cv2.imread(str(gray_stems[stem]), cv2.IMREAD_GRAYSCALE)
-        m = cv2.imread(str(mask_stems[stem]), cv2.IMREAD_GRAYSCALE)
-        if g is None or m is None:
-            print(f"[skip] failed to read {stem}", file=sys.stderr)
-            fail += 1
-            continue
-        if g.shape != m.shape:
-            print(f"[skip] shape mismatch for {stem}: gray={g.shape} mask={m.shape}",
-                  file=sys.stderr)
-            fail += 1
-            continue
-        pair_ok = pair_skip = 0
-        for tag, fn in TRANSFORMS.items():
-            gp = args.gray_aug / f"{stem}__{tag}.png"
-            mp = args.mask_aug / f"{stem}__{tag}.png"
-            if not args.overwrite and gp.exists() and mp.exists():
-                skip += 1
-                pair_skip += 1
-                continue
-            ga = np.ascontiguousarray(fn(g))
-            ma = np.ascontiguousarray(fn(m))
-            if not cv2.imwrite(str(gp), ga, PNG_PARAMS):
-                print(f"[fail] write: {gp}", file=sys.stderr); fail += 1; continue
-            if not cv2.imwrite(str(mp), ma, PNG_PARAMS):
-                print(f"[fail] write: {mp}", file=sys.stderr); fail += 1; continue
-            ok += 1
-            pair_ok += 1
-        dt_pair = (time.perf_counter() - t_pair) * 1000
-        print(f"[{i}/{n_pairs}] {stem}  wrote={pair_ok}/{n_tx}"
-              + (f" skipped={pair_skip}" if pair_skip else "")
-              + f"  [{dt_pair:.0f} ms]", flush=True)
-
-    dt = time.perf_counter() - t0
-    print(f"Done. wrote={ok}  skipped={skip}  errors={fail}  "
-          f"pairs={n_pairs}  total={dt:.2f} s")
-    return 0 if fail == 0 else 2
+    return 0 if overall_fail == 0 else 2
 
 
 if __name__ == "__main__":
