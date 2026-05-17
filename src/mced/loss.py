@@ -162,11 +162,32 @@ def compute_segments(
     )
 
 
+def _balance_by_class(
+    err: torch.Tensor, w: torch.Tensor, target_means: torch.Tensor,
+    edge_thr: float = 0.5,
+) -> torch.Tensor:
+    """Class-balanced weighted mean: split segments into edge / bg by
+    ``target_mean > edge_thr``, compute one weighted mean per class so
+    each class contributes the same regardless of how many segments fall
+    in it, and sum the two terms. Mirrors the pixel-loss balanced
+    decomposition at the segment level."""
+    if err.numel() == 0:
+        return err.sum()
+    is_edge = target_means > edge_thr
+    is_bg = ~is_edge
+    edge_w_sum = (w * is_edge).sum().clamp_min(1.0)
+    bg_w_sum = (w * is_bg).sum().clamp_min(1.0)
+    edge_term = (err * w * is_edge).sum() / edge_w_sum
+    bg_term = (err * w * is_bg).sum() / bg_w_sum
+    return edge_term + bg_term
+
+
 def segment_loss_touching(
     pred_logits: torch.Tensor,
     segments_cropped: torch.Tensor,
     target_means_full: torch.Tensor,
     weights_full: torch.Tensor,
+    balanced: bool = False,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Segment-aware loss for cropped training, "touching" semantics.
 
@@ -224,8 +245,12 @@ def segment_loss_touching(
     err = (pred_mean - tmeans).abs()
     err_present = err[present]
     w_present = w[present]
-    w_sum = w_present.sum().clamp_min(1.0)
-    loss = (err_present * w_present).sum() / w_sum
+    if balanced:
+        tmeans_present = tmeans[present]
+        loss = _balance_by_class(err_present, w_present, tmeans_present)
+    else:
+        w_sum = w_present.sum().clamp_min(1.0)
+        loss = (err_present * w_present).sum() / w_sum
     return loss, {
         "per_segment_err": err_present,
         "present_count": torch.tensor(float(present.sum().item()), device=device),
@@ -237,6 +262,7 @@ def segment_loss(
     target: torch.Tensor,
     segments: torch.Tensor,
     weights: torch.Tensor,
+    balanced: bool = False,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Per-segment |mean(sigmoid(pred)) - mean(target)|, weighted.
 
@@ -278,10 +304,14 @@ def segment_loss(
     s_sum = torch.zeros(N, device=device).scatter_add(0, idx, s_sel)
     t_sum = torch.zeros(N, device=device).scatter_add(0, idx, t_sel)
     denom = counts.clamp_min(1.0)
-    err = (s_sum / denom - t_sum / denom).abs()
+    t_mean = t_sum / denom
+    err = (s_sum / denom - t_mean).abs()
 
-    w_sum = w.sum().clamp_min(1.0)
-    loss = (err * w).sum() / w_sum
+    if balanced:
+        loss = _balance_by_class(err, w, t_mean)
+    else:
+        w_sum = w.sum().clamp_min(1.0)
+        loss = (err * w).sum() / w_sum
     return loss, {"per_segment_err": err, "mean_err": err.mean()}
 
 

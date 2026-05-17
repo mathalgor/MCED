@@ -55,10 +55,11 @@ def _one_loss(
         # IDs so partial segments are still judged against their full GT.
         labels, target_means, sizes, extents = touching_ctx
         weights = sizes if loss_type == "segment-count" else extents
-        return segment_loss_touching(pred, labels, target_means, weights.float())[0]
+        return segment_loss_touching(
+            pred, labels, target_means, weights.float(), balanced=balanced)[0]
     segments, sizes, extents = seg_ctx
     weights = sizes if loss_type == "segment-count" else extents
-    return segment_loss(pred, y, segments, weights.float())[0]
+    return segment_loss(pred, y, segments, weights.float(), balanced=balanced)[0]
 
 
 def _loss_for(
@@ -149,12 +150,12 @@ def main() -> int:
     ap.add_argument("--loss", choices=LOSS_CHOICES, default="pixel",
                     help="loss to optimise: pixel (default), segment-count, segment-extent")
     ap.add_argument("--balanced", dest="balanced", action="store_true", default=True,
-                    help="(default, pixel loss only) normalise overshoot by "
-                         "N_bg and undershoot by N_edge so the two class "
-                         "terms contribute equally")
+                    help="(default) class-balance the loss so edges and "
+                         "background contribute equally. Pixel loss: split "
+                         "overshoot/undershoot by N_bg / N_edge. Segment "
+                         "loss: split segments into edge / bg by target_mean")
     ap.add_argument("--unbalanced", dest="balanced", action="store_false",
-                    help="raw overshoot+undershoot sum — collapses to "
-                         "'predict bg everywhere' on edge-sparse images")
+                    help="raw sum — collapses to 'predict bg' on sparse data")
     ap.add_argument("--save-every", type=int, default=10,
                     help="overwrite last.pt every N epochs (best.pt is saved on improvement)")
     ap.add_argument("--crop-size", type=int, default=512,
