@@ -131,8 +131,22 @@ def main() -> int:
                          "'predict bg everywhere' on edge-sparse images")
     ap.add_argument("--save-every", type=int, default=10,
                     help="overwrite last.pt every N epochs (best.pt is saved on improvement)")
-    ap.add_argument("--num-workers", type=int, default=0)
+    ap.add_argument("--crop-size", type=int, default=512,
+                    help="random crop size for training (default 512); "
+                         "0 disables cropping (full image, batch must be 1)")
+    ap.add_argument("--batch-size", type=int, default=8,
+                    help="train batch size (eval is always 1, full image)")
+    ap.add_argument("--num-workers", type=int, default=4)
     args = ap.parse_args()
+
+    if args.crop_size == 0 and args.batch_size != 1:
+        print(f"--crop-size=0 requires --batch-size=1; forcing batch_size=1",
+              file=sys.stderr)
+        args.batch_size = 1
+    if args.loss != "pixel" and args.batch_size != 1:
+        print(f"--loss={args.loss} (segment-aware) requires --batch-size=1; "
+              f"forcing batch_size=1", file=sys.stderr)
+        args.batch_size = 1
 
     torch.manual_seed(args.seed)
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -140,8 +154,10 @@ def main() -> int:
     # ---------- datasets ----------
     train_root = args.data_root / "train"
     test_root = args.data_root / "test"
-    train_ds = MCEDDataset(train_root, splits=tuple(args.splits))
-    print(f"train: {len(train_ds)} samples  counts={train_ds.counts()}")
+    crop = args.crop_size if args.crop_size > 0 else None
+    train_ds = MCEDDataset(train_root, splits=tuple(args.splits), crop_size=crop)
+    print(f"train: {len(train_ds)} samples  counts={train_ds.counts()}  "
+          f"crop={crop}  batch={args.batch_size}")
 
     test_ds = None
     if test_root.is_dir() and (test_root / "gray").is_dir():
@@ -154,8 +170,10 @@ def main() -> int:
         print("test:  not found, skipping evaluation")
 
     train_loader = DataLoader(
-        train_ds, batch_size=1, shuffle=True, num_workers=args.num_workers,
-        pin_memory=(args.device == "cuda"))
+        train_ds, batch_size=args.batch_size, shuffle=True,
+        num_workers=args.num_workers,
+        pin_memory=(args.device == "cuda"),
+        persistent_workers=(args.num_workers > 0))
     test_loader = DataLoader(
         test_ds, batch_size=1, shuffle=False, num_workers=args.num_workers,
         pin_memory=(args.device == "cuda")) if test_ds is not None else None

@@ -69,6 +69,34 @@ def _to_edge_tensor(path: Path) -> torch.Tensor:
     return torch.from_numpy(arr).unsqueeze(0)
 
 
+def _random_crop_pair(
+    gray: torch.Tensor, mask: torch.Tensor, size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Random crop to ``size`` x ``size`` on both members of the pair.
+
+    If the image is smaller than ``size`` on any axis, scale up
+    proportionally with nearest-neighbour interpolation first (no
+    boundary artefacts on the 1-bit mask, segment values on gray remain
+    valid). Same transform on both."""
+    _, h, w = gray.shape
+    if h < size or w < size:
+        scale = max(size / h, size / w)
+        new_h = max(int(round(h * scale)), size)
+        new_w = max(int(round(w * scale)), size)
+        g_np = cv2.resize(gray.squeeze(0).numpy(), (new_w, new_h),
+                          interpolation=cv2.INTER_NEAREST)
+        m_np = cv2.resize(mask.squeeze(0).numpy(), (new_w, new_h),
+                          interpolation=cv2.INTER_NEAREST)
+        gray = torch.from_numpy(g_np).unsqueeze(0)
+        mask = torch.from_numpy(m_np).unsqueeze(0)
+        h, w = new_h, new_w
+    top = int(torch.randint(0, h - size + 1, (1,)).item())
+    left = int(torch.randint(0, w - size + 1, (1,)).item())
+    gray = gray[:, top:top + size, left:left + size].contiguous()
+    mask = mask[:, top:top + size, left:left + size].contiguous()
+    return gray, mask
+
+
 class MCEDDataset(Dataset):
     """Paired (gray, mask) dataset for MCED training/eval."""
 
@@ -77,6 +105,7 @@ class MCEDDataset(Dataset):
         root: str | Path,
         splits: Iterable[str] = ("real", "aug"),
         flat: bool = False,
+        crop_size: int | None = None,
     ) -> None:
         """If ``flat=True``, expects ``root/gray`` and ``root/mask`` directly
         (the layout of ``test/``). Otherwise expects the train layout
@@ -86,6 +115,7 @@ class MCEDDataset(Dataset):
             raise FileNotFoundError(f"dataset root does not exist: {root}")
         self.root = root
         self.splits = ("flat",) if flat else tuple(splits)
+        self.crop_size = crop_size
 
         samples: list[Sample] = []
         if flat:
@@ -118,6 +148,8 @@ class MCEDDataset(Dataset):
             raise RuntimeError(
                 f"shape mismatch for {s.gray_path.name}: "
                 f"gray={tuple(gray.shape)} mask={tuple(mask.shape)}")
+        if self.crop_size is not None:
+            gray, mask = _random_crop_pair(gray, mask, self.crop_size)
         return {
             "gray": gray,                         # (1, H, W) float32, edges=1
             "mask": mask,                         # (1, H, W) float32, edges=1
