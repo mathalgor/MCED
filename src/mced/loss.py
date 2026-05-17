@@ -33,6 +33,7 @@ def pixel_loss(
     balanced: bool = False,
     mask: torch.Tensor | None = None,
     edge_weight: float = 1.0,
+    edge_pct_norm: bool = False,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Differentiable overshoot+undershoot loss.
 
@@ -54,6 +55,13 @@ def pixel_loss(
             ``--gate-by-gray`` in training so the loss is only computed
             inside multi-Canny segments — matches what
             ``mced-infer --segment-postproc`` does at inference.
+        edge_pct_norm: if True, BOTH overshoot and undershoot are
+            normalised by the edge-pixel count (N_edge), giving a loss
+            in units of "% of target edge size". Naturally penalises
+            overshoot much more than undershoot (overshoot can exceed
+            N_edge by N_bg/N_edge times) — useful when the model keeps
+            adding noisy edges on top of the real outline. Mutually
+            exclusive with ``balanced``.
 
     Returns:
         ``(loss, parts)`` where ``parts`` is ``{'overshoot': ..., 'undershoot': ...}``
@@ -77,6 +85,17 @@ def pixel_loss(
         undershoot = undershoot * m
     else:
         m = None
+
+    if edge_pct_norm:
+        # Both terms normalised by the edge-pixel count. Symmetric in
+        # "% of target": 1.0 of overshoot = exceeding target by 100%.
+        keep = 1.0 if m is None else m
+        edge_count = (target * keep).sum().clamp_min(1.0) \
+            if m is not None else target.sum().clamp_min(1.0)
+        over_v = overshoot.sum() / edge_count
+        under_v = undershoot.sum() / edge_count
+        return over_v + edge_weight * under_v, {
+            "overshoot": over_v, "undershoot": under_v}
 
     if balanced:
         keep = 1.0 if m is None else m

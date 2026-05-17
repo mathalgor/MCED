@@ -46,11 +46,12 @@ def _one_loss(
     pred: torch.Tensor, y: torch.Tensor,
     loss_type: str, seg_ctx: tuple | None, balanced: bool,
     touching_ctx: tuple | None, gray_mask: torch.Tensor | None,
-    edge_weight: float,
+    edge_weight: float, edge_pct_norm: bool,
 ) -> torch.Tensor:
     if loss_type == "pixel":
         return pixel_loss(pred, y, balanced=balanced, mask=gray_mask,
-                          edge_weight=edge_weight)[0]
+                          edge_weight=edge_weight,
+                          edge_pct_norm=edge_pct_norm)[0]
     if touching_ctx is not None:
         labels, target_means, sizes, extents = touching_ctx
         weights = sizes if loss_type == "segment-count" else extents
@@ -67,14 +68,15 @@ def _loss_for(
     outs: list[torch.Tensor], y: torch.Tensor, deep: bool,
     loss_type: str, seg_ctx: tuple | None, balanced: bool,
     touching_ctx: tuple | None, gray_mask: torch.Tensor | None,
-    edge_weight: float,
+    edge_weight: float, edge_pct_norm: bool,
 ) -> torch.Tensor:
     if deep:
         return sum(_one_loss(o, y, loss_type, seg_ctx, balanced,
-                             touching_ctx, gray_mask, edge_weight)
+                             touching_ctx, gray_mask, edge_weight,
+                             edge_pct_norm)
                    for o in outs)
     return _one_loss(outs[-1], y, loss_type, seg_ctx, balanced,
-                     touching_ctx, gray_mask, edge_weight)
+                     touching_ctx, gray_mask, edge_weight, edge_pct_norm)
 
 
 def _epoch(
@@ -87,6 +89,7 @@ def _epoch(
     balanced: bool,
     gate_by_gray: bool,
     edge_weight: float,
+    edge_pct_norm: bool,
 ) -> dict[str, float]:
     is_train = opt is not None
     model.train(is_train)
@@ -129,11 +132,12 @@ def _epoch(
                     y_b = y[b:b + 1]
                     losses.append(_loss_for(
                         outs_b, y_b, deep, loss_type, seg_b, balanced,
-                        touching_b, None, edge_weight))
+                        touching_b, None, edge_weight, edge_pct_norm))
                 loss = sum(losses) / B
             else:
                 loss = _loss_for(outs, y, deep, loss_type, None, balanced,
-                                 None, gray_mask_batch, edge_weight)
+                                 None, gray_mask_batch, edge_weight,
+                                 edge_pct_norm)
 
             if is_train:
                 opt.zero_grad()
@@ -206,6 +210,14 @@ def main() -> int:
                          "<1.0 = less aggressive (e.g. 0.3 pushes the "
                          "model toward fewer / cleaner edges); >1.0 = "
                          "more aggressive")
+    ap.add_argument("--edge-pct-norm", action="store_true",
+                    help="(pixel loss only) third normalization mode: both "
+                         "overshoot and undershoot divided by N_edge. "
+                         "Symmetric in '% of target': 1.0 means exceeding "
+                         "(or missing) the outline by 100%%. Overshoot can "
+                         "blow up to N_bg/N_edge, so this naturally pushes "
+                         "the model away from noisy over-prediction. "
+                         "Mutually exclusive with --balanced / --unbalanced")
     ap.add_argument("--gate-by-gray", action="store_true",
                     help="(pixel loss only) mask the loss to pixels inside "
                          "multi-Canny gray segments (gray > 0). Aligns "
@@ -271,8 +283,8 @@ def main() -> int:
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     print(f"model: TED  params={count_parameters(model):,}  device={args.device}  "
           f"deep_supervision={args.deep}  lr={args.lr}  loss={args.loss}"
-          f"{' (balanced)' if args.balanced else ''}"
-          f"{f' edge_weight={args.edge_weight}' if (args.balanced and args.edge_weight != 1.0) else ''}"
+          f"{' (edge-pct-norm)' if (args.edge_pct_norm and args.loss == 'pixel') else (' (balanced)' if args.balanced else '')}"
+          f"{f' edge_weight={args.edge_weight}' if (args.edge_weight != 1.0) else ''}"
           f"{' [gate-by-gray]' if (args.gate_by_gray and args.loss == 'pixel') else ''}")
 
     # ---------- train loop ----------
@@ -284,10 +296,10 @@ def main() -> int:
             t0 = time.perf_counter()
             tr = _epoch(model, train_loader, args.device, args.deep, opt,
                         args.loss, args.balanced, args.gate_by_gray,
-                        args.edge_weight)
+                        args.edge_weight, args.edge_pct_norm)
             ev = _epoch(model, test_loader, args.device, args.deep, None,
                         args.loss, args.balanced, args.gate_by_gray,
-                        args.edge_weight) \
+                        args.edge_weight, args.edge_pct_norm) \
                 if test_loader is not None else None
             dt = time.perf_counter() - t0
 
