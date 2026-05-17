@@ -36,6 +36,7 @@ def pixel_loss(
     edge_pct_norm: bool = False,
     gray_strength: torch.Tensor | None = None,
     strength_shape: str = "linear",
+    strength_power: float = 1.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Differentiable overshoot+undershoot loss.
 
@@ -120,6 +121,12 @@ def pixel_loss(
             under_pw = 1.0 / (1.0 - g + eps)
         else:
             raise ValueError(f"unknown strength_shape: {strength_shape!r}")
+        if strength_power != 1.0:
+            # Inverse with K=2 gives max weight 400 (instead of 20) — model
+            # is much more strongly steered toward "do not commit weak /
+            # bg pixels". K<1 softens the curve.
+            over_pw = over_pw.pow(strength_power)
+            under_pw = under_pw.pow(strength_power)
         overshoot = overshoot * over_pw
         undershoot = undershoot * under_pw
 

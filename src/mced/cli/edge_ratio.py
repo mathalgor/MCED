@@ -53,7 +53,13 @@ def main() -> int:
     #   bg_mass_X  = sum( over_pw_X(g) )  over bg pixels  (target=0, in gray)
     #   edge_mass_X = sum( under_pw_X(g) ) over edge pixels (target=1)
     bg_mass_lin = edge_mass_lin = 0.0
+    # Per-K accumulators for inverse shape (K = power exponent).
+    # Linear shape doesn't need per-K accumulators because for typical
+    # K the natural edge_weight barely changes; inverse is the
+    # interesting one where mass changes dramatically with K.
     bg_mass_inv = edge_mass_inv = 0.0
+    bg_mass_inv15 = edge_mass_inv15 = 0.0
+    bg_mass_inv2 = edge_mass_inv2 = 0.0
     EPS_INV = 0.05
     n_pairs = 0
     for gp in sorted(args.gray_dir.iterdir()):
@@ -82,9 +88,15 @@ def main() -> int:
         # linear: over_pw=(1-g), under_pw=g
         bg_mass_lin += float(((1.0 - g_t) * (~e_t)).sum())
         edge_mass_lin += float((g_t * e_t).sum())
-        # inverse: over_pw=1/(g+eps), under_pw=1/(1-g+eps)
-        bg_mass_inv += float((1.0 / (g_t + EPS_INV) * (~e_t)).sum())
-        edge_mass_inv += float((1.0 / (1.0 - g_t + EPS_INV) * e_t).sum())
+        # inverse^K: over_pw = 1/(g+eps)^K, under_pw = 1/(1-g+eps)^K
+        inv_over = 1.0 / (g_t + EPS_INV)
+        inv_under = 1.0 / (1.0 - g_t + EPS_INV)
+        bg_mass_inv += float((inv_over * (~e_t)).sum())
+        edge_mass_inv += float((inv_under * e_t).sum())
+        bg_mass_inv15 += float((inv_over**1.5 * (~e_t)).sum())
+        edge_mass_inv15 += float((inv_under**1.5 * e_t).sum())
+        bg_mass_inv2 += float((inv_over**2 * (~e_t)).sum())
+        edge_mass_inv2 += float((inv_under**2 * e_t).sum())
 
         # Segment-level stats: per-segment classification by target_mean > 0.5.
         gray01 = (255.0 - g.astype(np.float32)) / 255.0
@@ -168,12 +180,16 @@ def main() -> int:
     print()
     print("--- pixel + --strength-weighted --strength-shape inverse (gated) ---")
     if bg_mass_inv > 0:
-        ew_inv = edge_mass_inv / bg_mass_inv
-        print(f"  natural edge_weight (edge_mass / bg_mass): {ew_inv:.4f}")
-        print(f"  suggested sweep: {ew_inv:.3f}, {ew_inv*1.3:.3f}, {ew_inv*1.6:.3f}")
-        print(f"  note: inverse weights blow bg_mass up by ~20x at bg/weak "
-              f"pixels, so natural edge_weight here is much smaller than the "
-              f"unweighted version above")
+        for K, bg_m, edge_m in [(1.0, bg_mass_inv, edge_mass_inv),
+                                (1.5, bg_mass_inv15, edge_mass_inv15),
+                                (2.0, bg_mass_inv2, edge_mass_inv2)]:
+            ew = edge_m / max(bg_m, 1e-12)
+            print(f"  K={K}  natural edge_weight: {ew:.5f}  "
+                  f"sweep: {ew:.4f}, {ew*1.3:.4f}, {ew*1.6:.4f}")
+        print(f"  note: max per-pixel weight grows as 20^K — 20 at K=1, "
+              f"~90 at K=1.5, 400 at K=2. Natural edge_weight scales down "
+              f"correspondingly because bg_mass picks up much more from "
+              f"weak/bg pixels than edge_mass picks up from strong edges.")
     else:
         print("  no bg mass — every in-gray pixel is in the outline")
     return 0

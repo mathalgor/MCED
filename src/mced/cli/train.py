@@ -49,13 +49,15 @@ def _one_loss(
     edge_weight: float, edge_pct_norm: bool,
     gray_strength: torch.Tensor | None,
     strength_shape: str,
+    strength_power: float,
 ) -> torch.Tensor:
     if loss_type == "pixel":
         return pixel_loss(pred, y, balanced=balanced, mask=gray_mask,
                           edge_weight=edge_weight,
                           edge_pct_norm=edge_pct_norm,
                           gray_strength=gray_strength,
-                          strength_shape=strength_shape)[0]
+                          strength_shape=strength_shape,
+                          strength_power=strength_power)[0]
     if touching_ctx is not None:
         labels, target_means, sizes, extents = touching_ctx
         weights = sizes if loss_type == "segment-count" else extents
@@ -75,15 +77,17 @@ def _loss_for(
     edge_weight: float, edge_pct_norm: bool,
     gray_strength: torch.Tensor | None,
     strength_shape: str,
+    strength_power: float,
 ) -> torch.Tensor:
     if deep:
         return sum(_one_loss(o, y, loss_type, seg_ctx, balanced,
                              touching_ctx, gray_mask, edge_weight,
-                             edge_pct_norm, gray_strength, strength_shape)
+                             edge_pct_norm, gray_strength, strength_shape,
+                             strength_power)
                    for o in outs)
     return _one_loss(outs[-1], y, loss_type, seg_ctx, balanced,
                      touching_ctx, gray_mask, edge_weight, edge_pct_norm,
-                     gray_strength, strength_shape)
+                     gray_strength, strength_shape, strength_power)
 
 
 def _epoch(
@@ -99,6 +103,7 @@ def _epoch(
     edge_pct_norm: bool,
     strength_weighted: bool,
     strength_shape: str,
+    strength_power: float,
 ) -> dict[str, float]:
     is_train = opt is not None
     model.train(is_train)
@@ -143,13 +148,13 @@ def _epoch(
                     losses.append(_loss_for(
                         outs_b, y_b, deep, loss_type, seg_b, balanced,
                         touching_b, None, edge_weight, edge_pct_norm, None,
-                        strength_shape))
+                        strength_shape, strength_power))
                 loss = sum(losses) / B
             else:
                 loss = _loss_for(outs, y, deep, loss_type, None, balanced,
                                  None, gray_mask_batch, edge_weight,
                                  edge_pct_norm, gray_strength_batch,
-                                 strength_shape)
+                                 strength_shape, strength_power)
 
             if is_train:
                 opt.zero_grad()
@@ -229,6 +234,12 @@ def main() -> int:
                          "1/(g+0.05) and 1/(1-g+0.05), capped at 20× — "
                          "differentiates dramatically at low g (weak edges "
                          "are exponentially more numerous)")
+    ap.add_argument("--strength-power", type=float, default=1.0,
+                    help="raise the strength weights to this power. K=1 "
+                         "(default) = inverse just statistically equalises "
+                         "levels. K=2 = inverse^2: max weight goes from 20 "
+                         "to 400, pushes hard against weak overshoot. K<1 "
+                         "softens the curve.")
     ap.add_argument("--strength-weighted", action="store_true",
                     help="(pixel loss only) weight per-pixel loss by edge "
                          "strength from gray map: undershoot ×= gray (miss "
@@ -312,7 +323,7 @@ def main() -> int:
           f"{' (edge-pct-norm)' if (args.edge_pct_norm and args.loss == 'pixel') else (' (balanced)' if args.balanced else '')}"
           f"{f' edge_weight={args.edge_weight}' if (args.edge_weight != 1.0) else ''}"
           f"{' [gate-by-gray]' if (args.gate_by_gray and args.loss == 'pixel') else ''}"
-          f"{f' [strength-weighted:{args.strength_shape}]' if (args.strength_weighted and args.loss == 'pixel') else ''}")
+          f"{f' [strength-weighted:{args.strength_shape}^{args.strength_power}]' if (args.strength_weighted and args.loss == 'pixel') else ''}")
 
     # ---------- train loop ----------
     log: list[dict] = []
@@ -324,11 +335,13 @@ def main() -> int:
             tr = _epoch(model, train_loader, args.device, args.deep, opt,
                         args.loss, args.balanced, args.gate_by_gray,
                         args.edge_weight, args.edge_pct_norm,
-                        args.strength_weighted, args.strength_shape)
+                        args.strength_weighted, args.strength_shape,
+                        args.strength_power)
             ev = _epoch(model, test_loader, args.device, args.deep, None,
                         args.loss, args.balanced, args.gate_by_gray,
                         args.edge_weight, args.edge_pct_norm,
-                        args.strength_weighted, args.strength_shape) \
+                        args.strength_weighted, args.strength_shape,
+                        args.strength_power) \
                 if test_loader is not None else None
             dt = time.perf_counter() - t0
 
