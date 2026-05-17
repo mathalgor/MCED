@@ -17,6 +17,7 @@ dependencies = [
 
 [project.scripts]
 mced-gen-gray = "mced.cli.gen_gray:main"
+mced-augment  = "mced.cli.augment:main"
 
 [tool.scikit-build]
 minimum-version = "0.8"
