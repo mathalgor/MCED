@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Train the MCED model on a dataset rooted at <data-root>.
+
+Expects the layout:
+
+    <data-root>/train/{gray,mask}/{real,aug}/<stem>.png
+    <data-root>/test/{gray,mask}/<stem>.png            # optional
+
+The dataset is loaded with the offline-only augmentation pipeline
+(`mced-gen-gray`, `mced-augment`); there is no runtime augmentation.
+
+Loss: pixel overshoot + undershoot (mced.loss.pixel_loss), summed over
+all four multi-scale outputs by default (deep supervision); pass
+``--no-deep-supervision`` to optimise only the final fused output.
+
+Saves ``best.pt`` (lowest test wrong-pixel rate), ``last.pt`` (last
+epoch), and a ``log.json`` with per-epoch metrics, into <out-dir>.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import torch
+from torch.utils.data import DataLoader
+
+from mced.dataset import MCEDDataset
+from mced.loss import hard_pixel_counts, pixel_loss
+from mced.model import TED, count_parameters
+
+
+def _loss_for(outs: list[torch.Tensor], y: torch.Tensor, deep: bool) -> torch.Tensor:
+    if deep:
+        return sum(pixel_loss(o, y)[0] for o in outs)
+    return pixel_loss(outs[-1], y)[0]
+
+
+def _epoch(
+    model: TED,
+    loader: DataLoader,
+    device: str,
+    deep: bool,
+    opt: torch.optim.Optimizer | None,
+) -> dict[str, float]:
+    is_train = opt is not None
+    model.train(is_train)
+    n_loss = n_wrong = n_total = n_over = n_under = 0
+    loss_sum = 0.0
+    ctx = torch.enable_grad() if is_train else torch.no_grad()
+    with ctx:
+        for batch in loader:
+            x = batch["gray"].to(device, non_blocking=True)
+            y = batch["mask"].to(device, non_blocking=True)
+            outs = model(x)
+            loss = _loss_for(outs, y, deep)
+            if is_train:
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+            loss_sum += float(loss.item())
+            n_loss += 1
+            hc = hard_pixel_counts(outs[-1], y)
+            n_wrong += hc["wrong_px"]
+            n_over += hc["overshoot_px"]
+            n_under += hc["undershoot_px"]
+            n_total += hc["total_px"]
+    return {
+        "loss": loss_sum / max(1, n_loss),
+        "wrong_px": n_wrong,
+        "overshoot_px": n_over,
+        "undershoot_px": n_under,
+        "total_px": n_total,
+        "wrong_pct": 100.0 * n_wrong / max(1, n_total),
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--data-root", type=Path, required=True,
+                    help="dataset root containing train/ and (optionally) test/")
+    ap.add_argument("--out-dir", type=Path, required=True,
+                    help="where to save checkpoints and log")
+    ap.add_argument("--epochs", type=int, default=100)
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--splits", nargs="+", default=["real", "aug"],
+                    choices=["real", "aug"], help="train splits to use")
+    ap.add_argument("--deep-supervision", dest="deep", action="store_true", default=True,
+                    help="(default) sum loss over all 4 multi-scale outputs")
+    ap.add_argument("--no-deep-supervision", dest="deep", action="store_false",
+                    help="optimise only the final fused output")
+    ap.add_argument("--save-every", type=int, default=10,
+                    help="overwrite last.pt every N epochs (best.pt is saved on improvement)")
+    ap.add_argument("--num-workers", type=int, default=0)
+    args = ap.parse_args()
+
+    torch.manual_seed(args.seed)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---------- datasets ----------
+    train_root = args.data_root / "train"
+    test_root = args.data_root / "test"
+    train_ds = MCEDDataset(train_root, splits=tuple(args.splits))
+    print(f"train: {len(train_ds)} samples  counts={train_ds.counts()}")
+
+    test_ds = None
+    if test_root.is_dir() and (test_root / "gray").is_dir():
+        try:
+            test_ds = MCEDDataset(test_root, flat=True)
+            print(f"test:  {len(test_ds)} samples")
+        except RuntimeError as e:
+            print(f"test:  skipped ({e})")
+    else:
+        print("test:  not found, skipping evaluation")
+
+    train_loader = DataLoader(
+        train_ds, batch_size=1, shuffle=True, num_workers=args.num_workers,
+        pin_memory=(args.device == "cuda"))
+    test_loader = DataLoader(
+        test_ds, batch_size=1, shuffle=False, num_workers=args.num_workers,
+        pin_memory=(args.device == "cuda")) if test_ds is not None else None
+
+    # ---------- model ----------
+    model = TED().to(args.device)
+    opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+    print(f"model: TED  params={count_parameters(model):,}  device={args.device}  "
+          f"deep_supervision={args.deep}  lr={args.lr}")
+
+    # ---------- train loop ----------
+    log: list[dict] = []
+    best_wrong = float("inf")
+    t_start = time.perf_counter()
+    try:
+        for epoch in range(1, args.epochs + 1):
+            t0 = time.perf_counter()
+            tr = _epoch(model, train_loader, args.device, args.deep, opt)
+            ev = _epoch(model, test_loader, args.device, args.deep, None) \
+                if test_loader is not None else None
+            dt = time.perf_counter() - t0
+
+            line = (f"ep {epoch:4d}/{args.epochs}  "
+                    f"train loss={tr['loss']:.5f} wrong={tr['wrong_pct']:.2f}% "
+                    f"(o={tr['overshoot_px']} u={tr['undershoot_px']})")
+            if ev is not None:
+                line += (f"  test loss={ev['loss']:.5f} wrong={ev['wrong_pct']:.2f}% "
+                         f"(o={ev['overshoot_px']} u={ev['undershoot_px']})")
+            line += f"  [{dt:.1f}s]"
+            print(line, flush=True)
+
+            log.append({"epoch": epoch, "dt_s": dt, "train": tr, "test": ev})
+
+            # checkpoints
+            improved = ev is not None and ev["wrong_px"] < best_wrong
+            if improved:
+                best_wrong = ev["wrong_px"]
+                torch.save(
+                    {"model": model.state_dict(), "epoch": epoch,
+                     "test_wrong_px": ev["wrong_px"], "args": vars(args)},
+                    args.out_dir / "best.pt")
+            if epoch % args.save_every == 0 or epoch == args.epochs:
+                torch.save(
+                    {"model": model.state_dict(), "epoch": epoch,
+                     "args": vars(args)},
+                    args.out_dir / "last.pt")
+    except KeyboardInterrupt:
+        print("\ninterrupted — saving last.pt", flush=True)
+        torch.save({"model": model.state_dict(), "epoch": epoch,
+                    "args": vars(args)}, args.out_dir / "last.pt")
+    finally:
+        with open(args.out_dir / "log.json", "w") as f:
+            json.dump(log, f, indent=2)
+        total = time.perf_counter() - t_start
+        print(f"done. total={total:.1f}s  log={args.out_dir/'log.json'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

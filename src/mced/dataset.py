@@ -76,19 +76,26 @@ class MCEDDataset(Dataset):
         self,
         root: str | Path,
         splits: Iterable[str] = ("real", "aug"),
+        flat: bool = False,
     ) -> None:
+        """If ``flat=True``, expects ``root/gray`` and ``root/mask`` directly
+        (the layout of ``test/``). Otherwise expects the train layout
+        ``root/gray/{real,aug}`` etc., and reads the requested ``splits``."""
         root = Path(root)
         if not root.is_dir():
             raise FileNotFoundError(f"dataset root does not exist: {root}")
         self.root = root
-        self.splits = tuple(splits)
+        self.splits = ("flat",) if flat else tuple(splits)
 
         samples: list[Sample] = []
-        for split in self.splits:
-            if split not in ("real", "aug"):
-                raise ValueError(f"unknown split: {split!r}")
-            samples.extend(_list_pairs(
-                root / "gray" / split, root / "mask" / split, split))
+        if flat:
+            samples.extend(_list_pairs(root / "gray", root / "mask", "flat"))
+        else:
+            for split in self.splits:
+                if split not in ("real", "aug"):
+                    raise ValueError(f"unknown split: {split!r}")
+                samples.extend(_list_pairs(
+                    root / "gray" / split, root / "mask" / split, split))
         if not samples:
             raise RuntimeError(
                 f"no paired samples found under {root} for splits={self.splits}")
