@@ -107,17 +107,18 @@ def list_stems(d: Path) -> dict[str, Path]:
 
 
 def _process_one_side(
-    args_tuple: tuple[str, str, str, bool],
+    args_tuple: tuple[str, str, str, bool, bool],
 ) -> tuple[str, int, int, int, float]:
     """Worker: augment one source file into ``out_dir``.
     Returns (stem, wrote, skipped, failed, dt_ms)."""
-    src_path, out_dir, stem, overwrite = args_tuple
+    src_path, out_dir, stem, overwrite, only_d4 = args_tuple
     t0 = time.perf_counter()
     img = cv2.imread(src_path, cv2.IMREAD_GRAYSCALE)
     if img is None:
         return (stem, 0, 0, 1, (time.perf_counter() - t0) * 1000)
+    transforms = D4_TRANSFORMS if only_d4 else TRANSFORMS
     wrote = skipped = failed = 0
-    for tag, fn in TRANSFORMS.items():
+    for tag, fn in transforms.items():
         out_path = Path(out_dir) / f"{stem}__{tag}.png"
         if not overwrite and out_path.exists():
             skipped += 1
@@ -132,6 +133,7 @@ def _process_one_side(
 
 def _run_side(
     label: str, real_dir: Path, aug_dir: Path, overwrite: bool, jobs: int,
+    only_d4: bool = False,
 ) -> tuple[int, int, int]:
     stems = list_stems(real_dir)
     if not stems:
@@ -139,8 +141,9 @@ def _run_side(
         return (0, 0, 1)
     aug_dir.mkdir(parents=True, exist_ok=True)
     n = len(stems)
-    n_tx = len(TRANSFORMS)
-    work = [(str(stems[s]), str(aug_dir), s, overwrite) for s in sorted(stems)]
+    n_tx = len(D4_TRANSFORMS if only_d4 else TRANSFORMS)
+    work = [(str(stems[s]), str(aug_dir), s, overwrite, only_d4)
+            for s in sorted(stems)]
 
     wrote = skipped = failed = 0
     t0 = time.perf_counter()
@@ -182,6 +185,12 @@ def main() -> int:
                     help="parallel worker processes (default: min(8, cpu_count))")
     ap.add_argument("--overwrite", action="store_true",
                     help="overwrite existing files in aug dirs (default: skip)")
+    ap.add_argument("--only-d4", action="store_true",
+                    help="generate only the 7 bit-exact D4 transforms "
+                         "(r90/r180/r270/flipH/flipV/trans/atrans) and "
+                         "skip the 20 nearest-neighbour 15° rotations. "
+                         "Useful on small datasets where the 15° staircase "
+                         "mask biases the model toward over-prediction")
     args = ap.parse_args()
 
     if not args.gray and not args.mask:
@@ -199,14 +208,16 @@ def main() -> int:
         if not gr.is_dir():
             print(f"--gray real dir does not exist: {gr}", file=sys.stderr)
             return 1
-        _, _, f = _run_side("gray", gr, ga, args.overwrite, args.jobs)
+        _, _, f = _run_side("gray", gr, ga, args.overwrite, args.jobs,
+                            only_d4=args.only_d4)
         overall_fail += f
     if args.mask:
         mr, ma = args.mask
         if not mr.is_dir():
             print(f"--mask real dir does not exist: {mr}", file=sys.stderr)
             return 1
-        _, _, f = _run_side("mask", mr, ma, args.overwrite, args.jobs)
+        _, _, f = _run_side("mask", mr, ma, args.overwrite, args.jobs,
+                            only_d4=args.only_d4)
         overall_fail += f
 
     return 0 if overall_fail == 0 else 2
