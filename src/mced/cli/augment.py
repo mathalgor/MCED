@@ -191,16 +191,31 @@ def main() -> int:
                          "skip the 20 nearest-neighbour 15° rotations. "
                          "Useful on small datasets where the 15° staircase "
                          "mask biases the model toward over-prediction")
+    ap.add_argument("--auto-gray", action="store_true",
+                    help="use train/gray/{real,aug} from mced.toml for "
+                         "the gray side (no need to type paths)")
+    ap.add_argument("--auto-mask", action="store_true",
+                    help="use train/mask/{real,aug} from mced.toml for "
+                         "the mask side")
     args = ap.parse_args()
 
-    if not args.gray and not args.mask:
-        # auto: use the standard layout from mced.toml
+    # --auto-* flags resolve to the standard layout from mced.toml. If
+    # called bare (no --gray/--mask/--auto-*), behave as full auto on
+    # both sides for backward compatibility.
+    if args.auto_gray or args.auto_mask or (not args.gray and not args.mask):
+        full_auto = not args.gray and not args.mask and not args.auto_gray and not args.auto_mask
+        if args.auto_gray and args.gray:
+            ap.error("pass either --gray REAL AUG or --auto-gray, not both")
+        if args.auto_mask and args.mask:
+            ap.error("pass either --mask REAL AUG or --auto-mask, not both")
         from mced.config import load_dataset_paths
         ds = load_dataset_paths()
-        args.gray = [ds.train_gray_real, ds.train_gray_aug]
-        args.mask = [ds.train_mask_real, ds.train_mask_aug]
-        print(f"[auto] gray: {args.gray[0]} -> {args.gray[1]}")
-        print(f"[auto] mask: {args.mask[0]} -> {args.mask[1]}")
+        if args.auto_gray or full_auto:
+            args.gray = [ds.train_gray_real, ds.train_gray_aug]
+            print(f"[auto] gray: {args.gray[0]} -> {args.gray[1]}")
+        if args.auto_mask or full_auto:
+            args.mask = [ds.train_mask_real, ds.train_mask_aug]
+            print(f"[auto] mask: {args.mask[0]} -> {args.mask[1]}")
 
     overall_fail = 0
     if args.gray:
