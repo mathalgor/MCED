@@ -1,6 +1,9 @@
 *.jpg
 *.png
 
+# Local MCED config (see mced.toml.template)
+mced.toml
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

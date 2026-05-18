@@ -102,14 +102,29 @@ def _compute_one(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("gray_dir", type=Path)
-    ap.add_argument("mask_dir", type=Path)
+    ap.add_argument("gray_dir", type=Path, nargs="?",
+                    help="(optional) override gray dir; default: "
+                         "train/gray/real from mced.toml")
+    ap.add_argument("mask_dir", type=Path, nargs="?",
+                    help="(optional) override mask dir; default: "
+                         "train/mask/real from mced.toml")
     ap.add_argument("--overwrite", action="store_true",
                     help="recompute existing .seg.npz files (default: skip)")
     ap.add_argument("--jobs", type=int,
                     default=min(8, os.cpu_count() or 1),
                     help="parallel worker processes (default: min(8, cpu_count))")
     args = ap.parse_args()
+
+    if args.gray_dir is None and args.mask_dir is None:
+        from mced.config import load_dataset_paths
+        ds = load_dataset_paths()
+        args.gray_dir = ds.train_gray_real
+        args.mask_dir = ds.train_mask_real
+        print(f"[auto] gray: {args.gray_dir}")
+        print(f"[auto] mask: {args.mask_dir}")
+    elif args.gray_dir is None or args.mask_dir is None:
+        ap.error("provide both gray_dir and mask_dir (or neither, to "
+                 "read from mced.toml)")
 
     for d in (args.gray_dir, args.mask_dir):
         if not d.is_dir():

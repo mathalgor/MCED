@@ -185,17 +185,39 @@ rather than re-created.
 ## 7. Quick start
 
 ```bash
-# build + install
-pip install .
+# build + install (editable: code changes are picked up immediately)
+pip install -e .
 
-# generate gray from RGB (both splits)
-mced-gen-gray <root>/train/rgb <root>/train/gray/real
-mced-gen-gray <root>/test/rgb  <root>/test/gray
-
-# offline augmentations (real → aug) for train only
-mced-augment <root>/train/gray/real <root>/train/mask/real \
-             <root>/train/gray/aug  <root>/train/mask/aug
-
-# train (writes best.pt, last.pt, log.json)
-mced-train --data-root <root> --out-dir ./ckpt --epochs 200
+# one-time setup: configure dataset path
+cp mced.toml.template mced.toml
+$EDITOR mced.toml                  # set [dataset].root to your data dir
 ```
+
+`mced.toml` is git-ignored — each developer keeps their own. All CLIs
+below walk up from the cwd looking for it; ``[dataset].root`` is
+resolved against the standard layout in §3.
+
+```bash
+# generate gray from RGB (both splits, auto from mced.toml)
+mced-gen-gray
+
+# offline augmentations (real → aug) for train, both gray and mask sides
+mced-augment
+
+# train (writes best.pt, last.pt, log.json into ./ckpt)
+mced-train --out-dir ./ckpt --epochs 200
+
+# inference on a folder of RGB
+mced-infer ./ckpt/best.pt ./some_rgb_dir ./outlines
+
+# (optional) report the natural edge_weight from your data
+mced-edge-ratio
+
+# (optional) precompute 4-conn segment cache (only needed for legacy
+# segment-aware losses; the default Jaccard loss does NOT need this)
+mced-precompute-segments
+```
+
+Manual overrides are still supported — pass positional dirs (or
+``--data-root`` for ``mced-train``) to bypass the config and process
+arbitrary paths.

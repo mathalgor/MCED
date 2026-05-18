@@ -16,13 +16,19 @@ pixels).
 The identity element is NOT written: the original already lives in real/.
 Output filenames: ``<stem>__<tag>.png``, e.g. ``cat__r90.png``.
 
-Usage (both sides):
+Usage (auto, both sides from mced.toml):
+
+    mced-augment
+
+Usage (override one or both sides explicitly):
 
     mced-augment --gray <gray_real> <gray_aug> --mask <mask_real> <mask_aug>
-
-Usage (mask only, e.g. when refreshing masks for already-augmented grays):
-
     mced-augment --mask <mask_real> <mask_aug>
+
+With no ``--gray`` / ``--mask`` flags the dataset root is read from
+``mced.toml`` and the standard paths are used:
+``train/gray/real → train/gray/aug`` and
+``train/mask/real → train/mask/aug``.
 
 Other options: ``--jobs N`` for multi-core, ``--overwrite`` to replace
 existing files (default: skip).
@@ -179,7 +185,13 @@ def main() -> int:
     args = ap.parse_args()
 
     if not args.gray and not args.mask:
-        ap.error("specify at least one of --gray REAL AUG or --mask REAL AUG")
+        # auto: use the standard layout from mced.toml
+        from mced.config import load_dataset_paths
+        ds = load_dataset_paths()
+        args.gray = [ds.train_gray_real, ds.train_gray_aug]
+        args.mask = [ds.train_mask_real, ds.train_mask_aug]
+        print(f"[auto] gray: {args.gray[0]} -> {args.gray[1]}")
+        print(f"[auto] mask: {args.mask[0]} -> {args.mask[1]}")
 
     overall_fail = 0
     if args.gray:

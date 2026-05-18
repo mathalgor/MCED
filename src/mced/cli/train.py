@@ -26,6 +26,7 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
+from mced.config import load_dataset_paths
 from mced.dataset import MCEDDataset, seg_collate
 from mced.loss import hard_pixel_counts, pixel_loss
 from mced.model import TEED, count_parameters
@@ -82,8 +83,8 @@ def _epoch(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--data-root", type=Path, required=True,
-                    help="dataset root containing train/ and (optionally) test/")
+    ap.add_argument("--data-root", type=Path, default=None,
+                    help="override dataset root (default: read from mced.toml)")
     ap.add_argument("--out-dir", type=Path, required=True,
                     help="where to save checkpoints and log")
     ap.add_argument("--epochs", type=int, default=100)
@@ -118,8 +119,9 @@ def main() -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     # ---------- datasets ----------
-    train_root = args.data_root / "train"
-    test_root = args.data_root / "test"
+    data_root = args.data_root or load_dataset_paths().root
+    train_root = data_root / "train"
+    test_root = data_root / "test"
     crop = args.crop_size if args.crop_size > 0 else None
     train_ds = MCEDDataset(train_root, splits=tuple(args.splits),
                            crop_size=crop, aug_only_d4=args.aug_only_d4,

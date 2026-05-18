@@ -1,0 +1,14 @@
+# MCED local config. Copy this file to `mced.toml` (next to it) and edit
+# the path below. `mced.toml` is git-ignored — each developer keeps their
+# own. All MCED CLIs (mced-gen-gray, mced-augment, mced-train,
+# mced-edge-ratio, mced-precompute-segments) read [dataset].root from
+# the nearest `mced.toml` walking up from the cwd.
+
+[dataset]
+# Absolute path to the dataset root. Must follow the standard layout
+# documented in README §3:
+#   <root>/train/rgb/             — source RGB
+#   <root>/train/gray/{real,aug}/ — multi-Canny gray maps
+#   <root>/train/mask/{real,aug}/ — reference outlines
+#   <root>/test/{rgb,gray,mask}/  — optional eval split
+root = "/home/andrzej/datasets/BIPED-canny"
