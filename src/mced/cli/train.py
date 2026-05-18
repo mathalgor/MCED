@@ -261,7 +261,8 @@ def main() -> int:
     best_state = (copy.deepcopy(model.state_dict())
                   if best_metric != float("inf") else None)
     no_improve = 0
-    rollback_count = 0
+    rollback_count = 0          # consecutive failed rollbacks; resets on improvement
+    total_rollbacks = 0         # monotonic, drives the RNG seed
     patience = max(1, int(args.initial_patience))
 
     # Per-epoch adaptive LR state.
@@ -350,10 +351,11 @@ def main() -> int:
                     and no_improve >= patience
                     and rollback_count < args.max_rollbacks):
                 rollback_count += 1
+                total_rollbacks += 1
                 model.load_state_dict(best_state)
                 opt = torch.optim.Adam(model.parameters(), lr=args.lr)
                 current_lr = args.lr                      # rollback resets LR
-                new_seed = args.seed + 1000 * rollback_count + 37
+                new_seed = args.seed + 1000 * total_rollbacks + 37
                 torch.manual_seed(new_seed)
                 no_improve = 0
                 patience = max(patience + 1, _next_patience(patience))
