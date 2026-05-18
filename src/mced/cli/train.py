@@ -39,6 +39,15 @@ LOSS_FNS = {
 }
 
 
+def _next_patience(p: int) -> int:
+    """Grow patience along the sequence 2,3,4,6,8,12,16,24,32,48,64,...
+    Alternates ×1.5 (from a power of two) and ×4/3 (to the next power
+    of two). Slower than plain doubling so early plateaux still get
+    quick retries while late ones earn long pauses."""
+    is_pot = p > 0 and (p & (p - 1)) == 0
+    return int(round(p * 1.5)) if is_pot else int(round(p * 4 / 3))
+
+
 def _loss_for(outs: list[torch.Tensor], y: torch.Tensor,
               deep: bool, loss_fn) -> torch.Tensor:
     if deep:
@@ -139,12 +148,12 @@ def main() -> int:
                          "that failed to beat best — so first attempts "
                          "are cheap shakes, later attempts wait longer. "
                          "A real improvement resets patience.")
-    ap.add_argument("--initial-patience", type=int, default=1,
+    ap.add_argument("--initial-patience", type=int, default=2,
                     help="(--rollback-on-plateau) epochs without "
-                         "improvement before the first rollback")
-    ap.add_argument("--patience-growth", type=float, default=2.0,
-                    help="(--rollback-on-plateau) multiplier on patience "
-                         "after each failed rollback")
+                         "improvement before the first rollback. After "
+                         "each failed rollback patience grows along "
+                         "2,3,4,6,8,12,16,24,32,48,... (alternating "
+                         "×1.5 and ×4/3 — slower than plain doubling).")
     ap.add_argument("--max-rollbacks", type=int, default=20,
                     help="(--rollback-on-plateau) hard cap on rollbacks "
                          "per run (after that training continues without "
@@ -347,11 +356,7 @@ def main() -> int:
                 new_seed = args.seed + 1000 * rollback_count + 37
                 torch.manual_seed(new_seed)
                 no_improve = 0
-                patience = max(
-                    patience + 1,
-                    int(round(args.initial_patience
-                              * (args.patience_growth ** rollback_count))),
-                )
+                patience = max(patience + 1, _next_patience(patience))
                 print(f"  [rollback #{rollback_count}] reloaded best "
                       f"(hard={best_metric:.6f}), seed→{new_seed}, "
                       f"next patience={patience}", flush=True)
