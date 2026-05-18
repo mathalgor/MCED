@@ -60,27 +60,62 @@ def _segment_postproc(
     prob: np.ndarray,
     gray_tensor_01: torch.Tensor,
     threshold: float,
+    strength_ratio: float = 1.0,
 ) -> np.ndarray:
-    """For each segment of gray, commit if mean(prob_in_seg) > threshold.
-    Returns a binary edge map (bool)."""
+    """For each segment of gray, commit if mean(prob_in_seg) * strength > threshold.
+
+    ``strength_ratio`` (R) shapes the per-segment strength weight along
+    the multi-Canny level (0=strongest edge, 254=weakest):
+
+        strength(level) = R ** (level / 254)
+
+      * R = 1.0 (default) — strength is uniformly 1; no rescaling, plain
+        ``mean(prob) > threshold`` test.
+      * R < 1 — strong segments (level≈0) keep strength≈1, weak
+        segments (level≈254) get strength≈R. Effective ratio between
+        strongest and weakest segments is ``1 / R``. E.g. R=0.05 means
+        a level-0 segment is 20× easier to commit than level-254.
+
+    Returns a binary edge map (bool).
+    """
     segments, _, _ = compute_segments(gray_tensor_01)
     seg = segments.cpu().numpy()
     edge = np.zeros_like(prob, dtype=bool)
     n = int(seg.max())
     if n == 0:
         return edge
-    # vectorised mean per segment via bincount
+    # vectorised mean(prob) per segment via bincount
     flat_seg = seg.ravel()
     flat_prob = prob.ravel().astype(np.float64)
     in_seg = flat_seg > 0
-    sums = np.bincount(flat_seg[in_seg], weights=flat_prob[in_seg], minlength=n + 1)
+    sums = np.bincount(flat_seg[in_seg], weights=flat_prob[in_seg],
+                       minlength=n + 1)
     counts = np.bincount(flat_seg[in_seg], minlength=n + 1)
     means = np.zeros(n + 1)
     means[1:] = sums[1:] / np.maximum(counts[1:], 1)
-    commit = means > threshold
+
+    if strength_ratio < 1.0:
+        # All pixels in a segment share the same gray value, so any pixel
+        # gives the segment's level. Use the per-segment mean of gray_01
+        # to recover it numerically (avoids picking a random pixel per id).
+        gray01 = gray_tensor_01.detach().cpu().numpy()
+        while gray01.ndim > 2:
+            gray01 = gray01[0]
+        flat_g = gray01.ravel().astype(np.float64)
+        g_sums = np.bincount(flat_seg[in_seg], weights=flat_g[in_seg],
+                             minlength=n + 1)
+        g_means = np.zeros(n + 1)
+        g_means[1:] = g_sums[1:] / np.maximum(counts[1:], 1)
+        # gray01 ∈ [0, 1] (edge=1 convention) → stored u8 level
+        levels = np.round((1.0 - g_means) * 255.0)         # 0=strongest, 255=bg
+        strength = np.power(strength_ratio, levels / 254.0)
+        scored = means * strength
+    else:
+        scored = means
+
+    commit = scored > threshold
     commit[0] = False
-    edge = commit[seg]
-    return edge
+    return commit[seg]
 
 
 def main() -> int:
@@ -92,6 +127,12 @@ def main() -> int:
     ap.add_argument("--segment-postproc", action="store_true",
                     help="commit whole 4-conn segments of the gray map "
                          "based on mean predicted probability")
+    ap.add_argument("--strength-ratio", type=float, default=0.05,
+                    help="(segment-postproc only) weight per-segment "
+                         "prob by strength = R^(level/254). R=1 disables "
+                         "weighting; R<1 makes weak segments harder to "
+                         "commit. Default 0.05 → level-0 segments are "
+                         "20× easier to commit than level-254")
     ap.add_argument("--save-prob", action="store_true",
                     help="also write a 0..255 probability map (suffix .prob.png)")
     ap.add_argument("--save-gray", action="store_true",
@@ -106,7 +147,8 @@ def main() -> int:
 
     model = _load_model(args.ckpt, args.device)
     print(f"loaded: {args.ckpt}  device={args.device}  "
-          f"threshold={args.threshold}  segment_postproc={args.segment_postproc}")
+          f"threshold={args.threshold}  segment_postproc={args.segment_postproc}"
+          f"{f' strength_ratio={args.strength_ratio}' if args.segment_postproc else ''}")
 
     ok = fail = 0
     t0 = time.perf_counter()
@@ -130,7 +172,8 @@ def main() -> int:
 
         if args.segment_postproc:
             edge = _segment_postproc(prob, torch.from_numpy(gray01),
-                                     args.threshold)
+                                     args.threshold,
+                                     strength_ratio=args.strength_ratio)
             outline = np.full(prob.shape, 255, dtype=np.uint8)
             outline[edge] = 0
         else:
