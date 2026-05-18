@@ -118,6 +118,36 @@ def _segment_postproc(
     return commit[seg]
 
 
+def _prob_to_dark_u8(prob: np.ndarray) -> np.ndarray:
+    """prob ∈ [0,1] → u8 with edge=dark convention:
+    prob=1.0 (edge) → 0 (dark), prob=0.0 (bg) → 255 (white)."""
+    return np.round(np.clip(1.0 - prob, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+
+def _segment_mean_prob(
+    prob: np.ndarray,
+    gray_tensor_01: torch.Tensor,
+) -> np.ndarray:
+    """For each pixel, return the mean probability over its 4-conn gray
+    segment. Pixels outside any segment get 0 (= bg in edge=1)."""
+    segments, _, _ = compute_segments(gray_tensor_01)
+    seg = segments.cpu().numpy()
+    n = int(seg.max())
+    out = np.zeros_like(prob, dtype=np.float64)
+    if n == 0:
+        return out
+    flat_seg = seg.ravel()
+    flat_prob = prob.ravel().astype(np.float64)
+    in_seg = flat_seg > 0
+    sums = np.bincount(flat_seg[in_seg], weights=flat_prob[in_seg],
+                       minlength=n + 1)
+    counts = np.bincount(flat_seg[in_seg], minlength=n + 1)
+    means = np.zeros(n + 1)
+    means[1:] = sums[1:] / np.maximum(counts[1:], 1)
+    out = means[seg]                   # broadcast back to image
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("ckpt", type=Path, help="checkpoint .pt produced by mced-train")
@@ -127,16 +157,38 @@ def main() -> int:
     ap.add_argument("--segment-postproc", action="store_true",
                     help="commit whole 4-conn segments of the gray map "
                          "based on mean predicted probability")
-    ap.add_argument("--strength-ratio", type=float, default=0.05,
+    ap.add_argument("--strength-ratio", type=float, default=1.0,
                     help="(segment-postproc only) weight per-segment "
-                         "prob by strength = R^(level/254). R=1 disables "
-                         "weighting; R<1 makes weak segments harder to "
-                         "commit. Default 0.05 → level-0 segments are "
-                         "20× easier to commit than level-254")
+                         "prob by strength = R^(level/254). R=1 (default) "
+                         "disables weighting; R<1 makes weak segments "
+                         "harder to commit, e.g. R=0.05 → level-0 segments "
+                         "are 20× easier to commit than level-254")
     ap.add_argument("--save-prob", action="store_true",
                     help="also write a 0..255 probability map (suffix .prob.png)")
     ap.add_argument("--save-gray", action="store_true",
                     help="also write the multi-Canny gray map (suffix .gray.png)")
+    ap.add_argument("--debug-pixel", action="store_true",
+                    help="debug mode: write a per-pixel dark-on-white "
+                         "map of (1 - prob)*255 (suffix .dbgpx.png). "
+                         "No threshold — prob=1 → 0 (dark), prob=0 → 255 "
+                         "(white). Lets you see the raw confidence map "
+                         "in outline convention")
+    ap.add_argument("--debug-segment", action="store_true",
+                    help="debug mode: per-pixel value is the mean(prob) of "
+                         "its 4-conn gray segment, then mapped dark-on-white "
+                         "(suffix .dbgseg.png). Pixels outside any segment "
+                         "stay 255 (white)")
+    ap.add_argument("--debug-rg", action="store_true",
+                    help="debug mode: RGB image (suffix .dbgrg.png) where "
+                         "R = .dbgseg value (segment-mean prob, dark=edge) "
+                         "and G = gray_u8. Colors: "
+                         "BLACK = both agree edge; WHITE (255,255,255) = "
+                         "both agree bg (special case: R=255 AND original "
+                         "gray=255 forces all three channels to 255); "
+                         "GREEN-ish (R=0,G≈127) = model edge but gray bg "
+                         "(hallucination); RED-ish (R=255,G≈0) = model bg "
+                         "but gray edge (miss). B channel is 0 except in "
+                         "the WHITE bg case")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
 
@@ -187,6 +239,26 @@ def main() -> int:
             cv2.imwrite(str(args.out_dir / f"{stem}.prob.png"), prob_u8, PNG_PARAMS)
         if args.save_gray:
             cv2.imwrite(str(args.out_dir / f"{stem}.gray.png"), gray_u8, PNG_PARAMS)
+        if args.debug_pixel:
+            dbg_px = _prob_to_dark_u8(prob)
+            cv2.imwrite(str(args.out_dir / f"{stem}.dbgpx.png"), dbg_px, PNG_PARAMS)
+        if args.debug_segment or args.debug_rg:
+            seg_mean = _segment_mean_prob(prob, torch.from_numpy(gray01))
+            dbg_seg = _prob_to_dark_u8(seg_mean)
+            if args.debug_segment:
+                cv2.imwrite(str(args.out_dir / f"{stem}.dbgseg.png"),
+                            dbg_seg, PNG_PARAMS)
+        if args.debug_rg:
+            # OpenCV wants BGR. R = dbg_seg, G = gray_u8, B = 0 by default. The
+            # "both agree bg" case (R=255 AND original gray=255) is
+            # forced to pure WHITE (255,255,255).
+            R = dbg_seg
+            both_bg = (R == 255) & (gray_u8 == 255)
+            G = np.where(both_bg, 255, gray_u8).astype(np.uint8)
+            B = np.where(both_bg, 255, 0).astype(np.uint8)
+            rgb_dbg = np.stack([B, G, R], axis=-1)
+            cv2.imwrite(str(args.out_dir / f"{stem}.dbgrg.png"),
+                        rgb_dbg, PNG_PARAMS)
 
         edge_px = int(np.count_nonzero(outline == 0))
         print(f"{src.name} -> {stem}.png  [{dt:.0f} ms  edges={edge_px} px]")
