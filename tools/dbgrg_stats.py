@@ -50,15 +50,47 @@ IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
 
 
 def _iter_files(dbg: Path):
+    """Yield .dbgrg.png inputs.
+
+    Single-file argument: pass through as-is.
+    Directory argument: only files whose stem ends with ``.dbgrg`` (i.e.
+    ``*.dbgrg.png``). Plain outlines (``<stem>.png`` produced by
+    mced-infer alongside the dbgrg) are skipped — they're not RGB
+    debug images and would give garbage R/G channels. Compare those
+    with tools/compare_outlines.py instead.
+    """
     if dbg.is_file():
         yield dbg
         return
     if not dbg.is_dir():
         print(f"dbgrg is not a file or dir: {dbg}", file=sys.stderr)
         return
+    n_total = n_kept = 0
     for f in sorted(dbg.iterdir()):
-        if f.is_file() and f.suffix.lower() in IMAGE_EXTS:
-            yield f
+        if not f.is_file() or f.suffix.lower() not in IMAGE_EXTS:
+            continue
+        n_total += 1
+        if not f.stem.endswith(".dbgrg"):
+            continue
+        n_kept += 1
+        yield f
+    if n_kept == 0 and n_total > 0:
+        print(f"[warn] {n_total} images in {dbg} but none match *.dbgrg.*; "
+              f"use tools/compare_outlines.py for plain outline PNGs",
+              file=sys.stderr)
+
+
+def _find_sibling_outline(dbg_path: Path) -> Path | None:
+    """For ``<stem>.dbgrg.png`` look for ``<stem>.png`` (or another image
+    ext) in the same directory — that's the model's binary outline."""
+    if not dbg_path.stem.endswith(".dbgrg"):
+        return None
+    base = dbg_path.stem[: -len(".dbgrg")]
+    for ext in IMAGE_EXTS:
+        cand = dbg_path.parent / f"{base}{ext}"
+        if cand.exists() and cand != dbg_path:
+            return cand
+    return None
 
 
 def _find_target(dbg_file: Path, tgt: Path) -> Path | None:
@@ -211,44 +243,95 @@ def levels_view(dbg_path: Path) -> None:
     print()
 
 
-def levels_need_view(dbg_path: Path, tgt_path: Path,
-                     edge_thr: int) -> None:
-    """Per G-level: full stats from --levels, plus a target-filtered
-    side showing the same three numbers (segs / pixels / mean prob)
-    restricted to segments where the majority of pixels are target=edge.
+_LN_COLS = 7  # tuple width per level: (n_seg, total_px, sum_R,
+              #                       segs_T, pixels_T, sum_R_T, pixels_O)
 
-    Read horizontally: "model produced X segs / pixels / mean prob, of
-    which target says T segs / pixels / mean prob should actually exist
-    at this level". Equality on both halves = full agreement; segs_T=0
-    while segs>0 = the level is pure model hallucination here.
+
+def _print_levels_need_table(per_level: dict[int, tuple], header: str) -> None:
+    print(header)
+    print(f"  {'level':>5}  {'segs':>5}  {'pixels':>10}  {'mean prob':>10}  "
+          f"|  {'segs_T':>6}  {'%segs':>6}  {'pixels_T':>10}  {'%pixels':>7}  "
+          f"{'mean prob_T':>12}  "
+          f"|  {'pixels_O':>10}  {'%pixels_O':>9}  {'T/O':>7}")
+    for v in sorted(per_level):
+        (n_seg, total_px, sum_R,
+         segs_T, pixels_T, sum_R_T, pixels_O) = per_level[v]
+        if total_px == 0 or n_seg == 0:
+            continue
+        mean_prob = 1.0 - (sum_R / total_px) / 255.0
+        if pixels_T > 0:
+            mean_prob_T = 1.0 - (sum_R_T / pixels_T) / 255.0
+            mean_prob_T_str = f"{mean_prob_T:12.6f}"
+        else:
+            mean_prob_T_str = f"{'n/a':>12}"
+        pct_segs = 100.0 * segs_T / n_seg
+        pct_px = 100.0 * pixels_T / total_px
+        pct_O = 100.0 * pixels_O / total_px
+        if pct_O > 0:
+            ratio_str = f"{pct_px / pct_O:7.3f}"
+        elif pct_px == 0:
+            ratio_str = f"{'—':>7}"           # both zero → undefined, blank-ish
+        else:
+            ratio_str = f"{'inf':>7}"         # target wants pixels, model committed 0
+        print(f"  {v:5d}  {n_seg:5d}  {int(total_px):10,d}  {mean_prob:10.6f}  "
+              f"|  {segs_T:6d}  {pct_segs:5.1f}%  "
+              f"{int(pixels_T):10,d}  {pct_px:6.2f}%  {mean_prob_T_str}  "
+              f"|  {int(pixels_O):10,d}  {pct_O:8.2f}%  {ratio_str}")
+    print()
+
+
+def levels_need_compute(dbg_path: Path, tgt_path: Path,
+                        edge_thr: int) -> dict[int, tuple] | None:
+    """Per-level tuple
+    ``(n_seg, total_px, sum_R, segs_T, pixels_T, sum_R_T, pixels_O)``
+    or None on read/shape error.
+
+    pixels_O = pixels at this level that are also "edge" in the
+    sibling outline ``<stem>.png`` next to the .dbgrg.png (i.e. the
+    model's binary commit decision). Missing sibling → pixels_O = 0
+    in the row but a warning is printed once per file.
     """
     img = cv2.imread(str(dbg_path), cv2.IMREAD_COLOR)
     tgt = cv2.imread(str(tgt_path), cv2.IMREAD_GRAYSCALE)
     if img is None or tgt is None:
         print(f"[skip] cannot read {dbg_path.name} / {tgt_path.name}",
               file=sys.stderr)
-        return
+        return None
     G = img[..., 1]; R = img[..., 2]
     if R.shape != tgt.shape:
         print(f"[skip] shape mismatch {dbg_path.name}: "
               f"dbgrg={R.shape} target={tgt.shape}", file=sys.stderr)
-        return
+        return None
     target_edge = (tgt < edge_thr)
+
+    # Sibling outline (.png) for the pixels_O column. Optional.
+    out_path = _find_sibling_outline(dbg_path)
+    outline_edge = None
+    if out_path is not None:
+        outline = cv2.imread(str(out_path), cv2.IMREAD_GRAYSCALE)
+        if outline is not None and outline.shape == R.shape:
+            outline_edge = (outline < edge_thr)
+        else:
+            print(f"[warn] sibling outline {out_path.name} unreadable / "
+                  f"shape mismatch — pixels_O = 0", file=sys.stderr)
+    else:
+        print(f"[warn] no sibling outline next to {dbg_path.name} — "
+              f"pixels_O = 0", file=sys.stderr)
 
     g_flat = G.ravel()
     r_flat = R.ravel().astype(np.float64)
     te_flat = target_edge.ravel().astype(np.int64)
-    sum_R = np.bincount(g_flat, weights=r_flat, minlength=256)
-    cnt   = np.bincount(g_flat, minlength=256)
+    sum_R_per_v = np.bincount(g_flat, weights=r_flat, minlength=256)
+    cnt_per_v = np.bincount(g_flat, minlength=256)
+    if outline_edge is not None:
+        oe_flat = outline_edge.ravel().astype(np.int64)
+        cnt_O_per_v = np.bincount(g_flat, weights=oe_flat, minlength=256)
+    else:
+        cnt_O_per_v = np.zeros(256, dtype=np.float64)
 
-    print(f"== levels-need: {dbg_path.name}  vs  {tgt_path.name}  "
-          f"({R.shape[1]}x{R.shape[0]}) ==")
-    print(f"  {'level':>5}  {'segs':>5}  {'pixels':>10}  {'mean prob':>10}  "
-          f"|  {'segs_T':>6}  {'%segs':>6}  {'pixels_T':>10}  {'%pixels':>7}  "
-          f"{'mean prob_T':>12}")
-
+    out: dict[int, tuple] = {}
     for v in range(255):
-        if cnt[v] == 0:
+        if cnt_per_v[v] == 0:
             continue
         mask_v = (G == v).astype(np.uint8)
         n_cc, labels, _, _ = cv2.connectedComponentsWithStats(
@@ -256,8 +339,6 @@ def levels_need_view(dbg_path: Path, tgt_path: Path,
         n_seg = n_cc - 1
         if n_seg == 0:
             continue
-        total_px = int(cnt[v])
-
         flat_lab = labels.ravel()
         in_v = flat_lab > 0
         edges_per_seg = np.bincount(
@@ -266,32 +347,42 @@ def levels_need_view(dbg_path: Path, tgt_path: Path,
         sizes_per_seg = np.bincount(
             flat_lab[in_v], minlength=n_cc
         )[1:].astype(np.int64)
-        bg_per_seg = sizes_per_seg - edges_per_seg
         sum_r_per_seg = np.bincount(
             flat_lab[in_v], weights=r_flat[in_v], minlength=n_cc
         )[1:]
-        prob_per_seg = 1.0 - (sum_r_per_seg / np.maximum(sizes_per_seg, 1)) / 255.0
-
-        # all-pixel side: mean prob weighted by size across the whole level
-        mean_prob = 1.0 - (sum_R[v] / cnt[v]) / 255.0
-
-        # target-filtered side: only segments where edges > size/2
         majority_edge = edges_per_seg * 2 > sizes_per_seg
         segs_T = int(majority_edge.sum())
         pixels_T = int(sizes_per_seg[majority_edge].sum())
-        if pixels_T > 0:
-            sum_R_T = float(sum_r_per_seg[majority_edge].sum())
-            mean_prob_T = 1.0 - (sum_R_T / pixels_T) / 255.0
-            mean_prob_T_str = f"{mean_prob_T:12.6f}"
-        else:
-            mean_prob_T_str = f"{'n/a':>12}"
+        sum_R_T = float(sum_r_per_seg[majority_edge].sum()) if pixels_T else 0.0
+        pixels_O = int(cnt_O_per_v[v])
+        out[v] = (n_seg, int(cnt_per_v[v]), float(sum_R_per_v[v]),
+                  segs_T, pixels_T, sum_R_T, pixels_O)
+    return out
 
-        pct_segs = 100.0 * segs_T / n_seg
-        pct_px   = 100.0 * pixels_T / total_px
-        print(f"  {v:5d}  {n_seg:5d}  {total_px:10,d}  {mean_prob:10.6f}  "
-              f"|  {segs_T:6d}  {pct_segs:5.1f}%  "
-              f"{pixels_T:10,d}  {pct_px:6.2f}%  {mean_prob_T_str}")
-    print()
+
+def _accumulate(acc: dict[int, tuple], pl: dict[int, tuple]) -> None:
+    for v, t in pl.items():
+        if v in acc:
+            acc[v] = tuple(a + b for a, b in zip(acc[v], t))
+        else:
+            acc[v] = t
+
+
+def levels_need_view(dbg_path: Path, tgt_path: Path,
+                     edge_thr: int) -> dict[int, tuple] | None:
+    """Print the per-file table and return the per-level accumulator
+    dict (for cross-file summary). See ``levels_need_compute`` for the
+    tuple shape and the table layout for the reading guide."""
+    pl = levels_need_compute(dbg_path, tgt_path, edge_thr)
+    if pl is None:
+        return None
+    img_shape_hint = ""                                    # purely cosmetic
+    _print_levels_need_table(
+        pl,
+        header=(f"== levels-need: {dbg_path.name}  vs  "
+                f"{tgt_path.name} ==")
+    )
+    return pl
 
 
 # ---------------------------------------------------------------------------
@@ -336,6 +427,8 @@ def main() -> int:
         return 1
 
     n = 0
+    levels_need_acc: dict[int, tuple] = {}
+    n_levels_need = 0
     for dbg in _iter_files(args.dbgrg):
         if args.levels:
             levels_view(dbg)
@@ -344,10 +437,20 @@ def main() -> int:
             print(f"[skip] no target for {dbg.name}", file=sys.stderr)
             continue
         if args.levels_need:
-            levels_need_view(dbg, tgt, args.edge_thr)
+            pl = levels_need_view(dbg, tgt, args.edge_thr)
+            if pl is not None:
+                _accumulate(levels_need_acc, pl)
+                n_levels_need += 1
         if args.histograms:
             histograms_view(dbg, tgt, args.pred_thr, args.edge_thr, args.bins)
         n += 1
+
+    if args.levels_need and n_levels_need > 1:
+        _print_levels_need_table(
+            levels_need_acc,
+            header=f"== levels-need: SUMMARY across {n_levels_need} files =="
+        )
+
     if n == 0:
         print("no files analysed", file=sys.stderr)
         return 1
