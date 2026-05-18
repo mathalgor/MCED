@@ -200,6 +200,52 @@ class TEED(nn.Module):
         return results
 
 
+class TEEDup(nn.Module):
+    """Wider/deeper TEED for MCED (1-channel input).
+
+    Combines Lever 1 (widen) and Lever 2 (deeper dense block) from
+    TEED-varia/EXTENDING.md:
+      * channel widths 24 / 48 / 72 (was 16 / 32 / 48)
+      * dense block with 2 layers (was 1)
+    Architecture, forward pass and output list are otherwise unchanged.
+    ~180k params (~3× TEED). Use when TEED saturates on better data
+    (loss plateau even with --rollback-on-plateau / better targets).
+    """
+
+    IN_CHANNELS = 1
+
+    def __init__(self):
+        super().__init__()
+        self.block_1 = DoubleConvBlock(self.IN_CHANNELS, 24, 24, stride=2)
+        self.block_2 = DoubleConvBlock(24, 48, use_act=False)
+        self.dblock_3 = _DenseBlock(2, 48, 72)
+
+        self.maxpool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+
+        self.side_1 = SingleConvBlock(24, 48, 2)
+        self.pre_dense_3 = SingleConvBlock(48, 72, 1)
+
+        self.up_block_1 = UpConvBlock(24, 1)
+        self.up_block_2 = UpConvBlock(48, 1)
+        self.up_block_3 = UpConvBlock(72, 2)
+
+        self.block_cat = DoubleFusion(3, 3)
+
+        self.apply(weight_init)
+
+    # _slice and forward inherited from TEED via class-level reference;
+    # both are state-independent and only rely on attributes we set above.
+    _slice = TEED.__dict__["_slice"]
+    forward = TEED.forward
+
+
+# Public dispatch: name → class. mced-train / mced-infer use this.
+MODELS: dict[str, type[nn.Module]] = {
+    "teed":   TEED,
+    "teedup": TEEDup,
+}
+
+
 def count_parameters(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
@@ -210,8 +256,9 @@ TED = TEED
 
 
 if __name__ == "__main__":
-    m = TEED()
-    print(f"params: {count_parameters(m):,}")
+    for name, cls in MODELS.items():
+        m = cls()
+        print(f"{name}: params={count_parameters(m):,}")
     x = torch.rand(2, 1, 352, 352)
     outs = m(x)
     for i, o in enumerate(outs):

@@ -30,7 +30,7 @@ from torch.utils.data import DataLoader
 from mced.config import load_dataset_paths
 from mced.dataset import MCEDDataset, seg_collate
 from mced.loss import hard_pixel_counts, mse_loss, pixel_loss
-from mced.model import TEED, count_parameters
+from mced.model import MODELS, TEED, count_parameters
 
 
 LOSS_FNS = {
@@ -149,6 +149,22 @@ def main() -> int:
                     help="(--rollback-on-plateau) hard cap on rollbacks "
                          "per run (after that training continues without "
                          "more rollbacks)")
+    ap.add_argument("--model", choices=list(MODELS), default="teed",
+                    help="model variant: teed (default, ~58k params) or "
+                         "teedup (~220k params; wider channels + 2-layer "
+                         "dense block, use when teed saturates)")
+    ap.add_argument("--lr-adapt", action="store_true",
+                    help="adapt LR per epoch: on no improvement multiply "
+                         "by --lr-shrink, on improvement multiply by "
+                         "--lr-grow. Capped at the initial --lr (top) and "
+                         "--lr-min (bottom). Rollback (if enabled) resets "
+                         "LR to the initial value.")
+    ap.add_argument("--lr-shrink", type=float, default=0.9,
+                    help="(--lr-adapt) per-epoch shrink factor on no improvement")
+    ap.add_argument("--lr-grow", type=float, default=1.2,
+                    help="(--lr-adapt) per-epoch grow factor on improvement")
+    ap.add_argument("--lr-min", type=float, default=None,
+                    help="(--lr-adapt) lower bound for LR (default: lr * 0.01)")
     args = ap.parse_args()
     loss_fn = LOSS_FNS[args.loss]
 
@@ -194,10 +210,12 @@ def main() -> int:
         collate_fn=seg_collate) if test_ds is not None else None
 
     # ---------- model ----------
-    model = TEED().to(args.device)
+    model_cls = MODELS[args.model]
+    model = model_cls().to(args.device)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
-    print(f"model: TEED  params={count_parameters(model):,}  device={args.device}  "
-          f"deep_supervision={args.deep}  lr={args.lr}  loss={args.loss}")
+    print(f"model: {model_cls.__name__}  params={count_parameters(model):,}  "
+          f"device={args.device}  deep_supervision={args.deep}  "
+          f"lr={args.lr}  loss={args.loss}")
 
     # ---------- resume ----------
     start_epoch = 1
@@ -237,6 +255,14 @@ def main() -> int:
     rollback_count = 0
     patience = max(1, int(args.initial_patience))
 
+    # Per-epoch adaptive LR state.
+    current_lr = args.lr
+    lr_min = args.lr_min if args.lr_min is not None else args.lr * 0.01
+
+    def _set_lr(lr: float) -> None:
+        for pg in opt.param_groups:
+            pg["lr"] = lr
+
     # ---------- train loop ----------
     t_start = time.perf_counter()
     try:
@@ -266,6 +292,8 @@ def main() -> int:
                          f"hard={ev['hard_loss']:.4f} "
                          f"(wrong={ev['wrong_px']} union={ev['union_px']})")
             line += f"  [{dt:.1f}s]"
+            if args.lr_adapt:
+                line += f"  lr={current_lr:.2e}"
             if improved:
                 line += "  <"
             print(line, flush=True)
@@ -288,6 +316,18 @@ def main() -> int:
                     args.out_dir / "best.pt")
             else:
                 no_improve += 1
+
+            # Adaptive LR: bump on improvement (capped at initial),
+            # shrink on no improvement (floored at lr_min).
+            if args.lr_adapt:
+                if improved:
+                    new_lr = min(current_lr * args.lr_grow, args.lr)
+                else:
+                    new_lr = max(current_lr * args.lr_shrink, lr_min)
+                if new_lr != current_lr:
+                    current_lr = new_lr
+                    _set_lr(current_lr)
+
             if epoch % args.save_every == 0 or epoch == start_epoch + args.epochs - 1:
                 torch.save(
                     {"model": model.state_dict(), "epoch": epoch,
@@ -303,6 +343,7 @@ def main() -> int:
                 rollback_count += 1
                 model.load_state_dict(best_state)
                 opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+                current_lr = args.lr                      # rollback resets LR
                 new_seed = args.seed + 1000 * rollback_count + 37
                 torch.manual_seed(new_seed)
                 no_improve = 0

@@ -33,18 +33,30 @@ import torch
 
 import mced
 from mced.loss import compute_segments
-from mced.model import TEED
+from mced.model import MODELS, TEED
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 PNG_PARAMS = [cv2.IMWRITE_PNG_COMPRESSION, 7]
 
 
-def _load_model(ckpt_path: Path, device: str) -> TEED:
+def _load_model(ckpt_path: Path, device: str,
+                model_override: str | None = None):
+    """Load a checkpoint, auto-picking the model class from ckpt['args']
+    ['model'] when present. ``model_override`` forces a specific class."""
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-    model = TEED().to(device)
+    name = model_override
+    if name is None and isinstance(ckpt, dict):
+        name = (ckpt.get("args") or {}).get("model")
+    if name is None:
+        name = "teed"                                   # back-compat default
+    if name not in MODELS:
+        raise SystemExit(f"unknown model in checkpoint: {name!r}; "
+                         f"override with --model {list(MODELS)}")
+    model = MODELS[name]().to(device)
     state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
     model.load_state_dict(state)
     model.eval()
+    print(f"loaded model: {name}  ({sum(p.numel() for p in model.parameters()):,} params)")
     return model
 
 
@@ -201,6 +213,9 @@ def main() -> int:
                          "but gray edge (miss). B channel is 0 except in "
                          "the WHITE bg case")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--model", choices=list(MODELS), default=None,
+                    help="override model class (default: read from "
+                         "ckpt['args']['model'], or 'teed' for old checkpoints)")
     args = ap.parse_args()
 
     if not args.in_dir.is_dir():
@@ -208,7 +223,7 @@ def main() -> int:
         return 1
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    model = _load_model(args.ckpt, args.device)
+    model = _load_model(args.ckpt, args.device, model_override=args.model)
     print(f"loaded: {args.ckpt}  device={args.device}  "
           f"threshold={args.threshold}  segment_postproc={args.segment_postproc}"
           f"{f' strength_ratio={args.strength_ratio}' if args.segment_postproc else ''}")
