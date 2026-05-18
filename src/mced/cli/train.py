@@ -18,6 +18,7 @@ Saves ``best.pt`` (lowest test loss), ``last.pt`` (last epoch), and a
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import sys
 import time
@@ -128,6 +129,26 @@ def main() -> int:
                          "beat so best.pt is overwritten only on real "
                          "improvement. --epochs is the count of MORE "
                          "epochs to run, not a new total.")
+    ap.add_argument("--rollback-on-plateau", action="store_true",
+                    help="when training stops improving, reload the in-"
+                         "memory best snapshot, re-init Adam, bump the "
+                         "RNG seed and try again. Patience starts small "
+                         "(--initial-patience, default 1 = rollback after "
+                         "the first non-improving epoch) and grows by "
+                         "--patience-growth on every consecutive rollback "
+                         "that failed to beat best — so first attempts "
+                         "are cheap shakes, later attempts wait longer. "
+                         "A real improvement resets patience.")
+    ap.add_argument("--initial-patience", type=int, default=1,
+                    help="(--rollback-on-plateau) epochs without "
+                         "improvement before the first rollback")
+    ap.add_argument("--patience-growth", type=float, default=2.0,
+                    help="(--rollback-on-plateau) multiplier on patience "
+                         "after each failed rollback")
+    ap.add_argument("--max-rollbacks", type=int, default=20,
+                    help="(--rollback-on-plateau) hard cap on rollbacks "
+                         "per run (after that training continues without "
+                         "more rollbacks)")
     args = ap.parse_args()
     loss_fn = LOSS_FNS[args.loss]
 
@@ -207,6 +228,15 @@ def main() -> int:
                 print(f"could not read existing log {existing_log}: {e}",
                       file=sys.stderr)
 
+    # In-memory snapshot of best weights (for rollback on plateau).
+    # If we resumed from best.pt the current model IS that best, so
+    # snapshot it now.
+    best_state = (copy.deepcopy(model.state_dict())
+                  if best_metric != float("inf") else None)
+    no_improve = 0
+    rollback_count = 0
+    patience = max(1, int(args.initial_patience))
+
     # ---------- train loop ----------
     t_start = time.perf_counter()
     try:
@@ -243,6 +273,11 @@ def main() -> int:
             log.append({"epoch": epoch, "dt_s": dt, "train": tr, "test": ev})
             if improved:
                 best_metric = ev_metric
+                best_state = copy.deepcopy(model.state_dict())
+                no_improve = 0
+                # Real improvement: shake aggressively again next time.
+                rollback_count = 0
+                patience = max(1, int(args.initial_patience))
                 torch.save(
                     {"model": model.state_dict(), "epoch": epoch,
                      "best_metric_source": metric_source,
@@ -251,11 +286,34 @@ def main() -> int:
                      "best_union_px": ref["union_px"],
                      "args": vars(args)},
                     args.out_dir / "best.pt")
+            else:
+                no_improve += 1
             if epoch % args.save_every == 0 or epoch == start_epoch + args.epochs - 1:
                 torch.save(
                     {"model": model.state_dict(), "epoch": epoch,
                      "args": vars(args)},
                     args.out_dir / "last.pt")
+
+            # Plateau check: roll back to best, re-init optimiser, bump
+            # RNG seed to break determinism, grow patience for next try.
+            if (args.rollback_on_plateau
+                    and best_state is not None
+                    and no_improve >= patience
+                    and rollback_count < args.max_rollbacks):
+                rollback_count += 1
+                model.load_state_dict(best_state)
+                opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+                new_seed = args.seed + 1000 * rollback_count + 37
+                torch.manual_seed(new_seed)
+                no_improve = 0
+                patience = max(
+                    patience + 1,
+                    int(round(args.initial_patience
+                              * (args.patience_growth ** rollback_count))),
+                )
+                print(f"  [rollback #{rollback_count}] reloaded best "
+                      f"(hard={best_metric:.6f}), seed→{new_seed}, "
+                      f"next patience={patience}", flush=True)
     except KeyboardInterrupt:
         print("\ninterrupted — saving last.pt", flush=True)
         torch.save({"model": model.state_dict(), "epoch": epoch,
