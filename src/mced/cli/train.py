@@ -260,6 +260,11 @@ def main() -> int:
     # snapshot it now.
     best_state = (copy.deepcopy(model.state_dict())
                   if best_metric != float("inf") else None)
+    # "alt" snapshot: best state OBSERVED since the last new best —
+    # always strictly worse than best, but typically reached from a
+    # different trajectory after a rollback. Reset on every new best.
+    alt_state = None
+    alt_metric = float("inf")
     no_improve = 0
     rollback_count = 0          # consecutive failed rollbacks; resets on improvement
     total_rollbacks = 0         # monotonic, drives the RNG seed
@@ -312,6 +317,10 @@ def main() -> int:
             if improved:
                 best_metric = ev_metric
                 best_state = copy.deepcopy(model.state_dict())
+                # New best invalidates the alt snapshot — start collecting
+                # a fresh "near best from a different trajectory" again.
+                alt_state = None
+                alt_metric = float("inf")
                 no_improve = 0
                 # Real improvement: shake aggressively again next time.
                 rollback_count = 0
@@ -326,6 +335,12 @@ def main() -> int:
                     args.out_dir / "best.pt")
             else:
                 no_improve += 1
+                # Track the best NON-best state since the last improvement.
+                # Used as an alternate rollback target — never equal to
+                # best, often from a different basin.
+                if ev_metric == ev_metric and ev_metric < alt_metric:
+                    alt_metric = ev_metric
+                    alt_state = copy.deepcopy(model.state_dict())
 
             # Adaptive LR: bump on improvement (capped at initial),
             # shrink on no improvement (floored at lr_min).
@@ -352,15 +367,21 @@ def main() -> int:
                     and rollback_count < args.max_rollbacks):
                 rollback_count += 1
                 total_rollbacks += 1
-                model.load_state_dict(best_state)
+                # Alternate: odd rollback → best, even → alt (if available
+                # and not equal-to-or-better than best, which shouldn't happen).
+                use_alt = (alt_state is not None and rollback_count % 2 == 0)
+                src_state = alt_state if use_alt else best_state
+                src_label = "alt" if use_alt else "best"
+                src_metric = alt_metric if use_alt else best_metric
+                model.load_state_dict(src_state)
                 opt = torch.optim.Adam(model.parameters(), lr=args.lr)
                 current_lr = args.lr                      # rollback resets LR
                 new_seed = args.seed + 1000 * total_rollbacks + 37
                 torch.manual_seed(new_seed)
                 no_improve = 0
                 patience = max(patience + 1, _next_patience(patience))
-                print(f"  [rollback #{rollback_count}] reloaded best "
-                      f"(hard={best_metric:.6f}), seed→{new_seed}, "
+                print(f"  [rollback #{rollback_count}] reloaded {src_label} "
+                      f"(hard={src_metric:.6f}), seed→{new_seed}, "
                       f"next patience={patience}", flush=True)
     except KeyboardInterrupt:
         print("\ninterrupted — saving last.pt", flush=True)
