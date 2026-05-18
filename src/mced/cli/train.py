@@ -183,6 +183,14 @@ def main() -> int:
                   if test_loader is not None else None)
             dt = time.perf_counter() - t0
 
+            # best.pt by hard_loss (= wrong/union) on test if available,
+            # otherwise train. Compute first so we can mark the log line.
+            metric_source = "test" if ev is not None else "train"
+            ref = ev if ev is not None else tr
+            ev_metric = ref["hard_loss"]
+            improved = (ev_metric == ev_metric  # NaN guard
+                        and ev_metric < best_metric)
+
             line = (f"ep {epoch:4d}/{args.epochs}  "
                     f"train loss={tr['loss']:.5f} "
                     f"hard={tr['hard_loss']:.4f} "
@@ -192,17 +200,11 @@ def main() -> int:
                          f"hard={ev['hard_loss']:.4f} "
                          f"(wrong={ev['wrong_px']} union={ev['union_px']})")
             line += f"  [{dt:.1f}s]"
+            if improved:
+                line += "  <"
             print(line, flush=True)
 
             log.append({"epoch": epoch, "dt_s": dt, "train": tr, "test": ev})
-
-            # best.pt by hard_loss (= wrong/union) on test if available,
-            # otherwise train.
-            metric_source = "test" if ev is not None else "train"
-            ref = ev if ev is not None else tr
-            ev_metric = ref["hard_loss"]
-            improved = (ev_metric == ev_metric  # NaN guard
-                        and ev_metric < best_metric)
             if improved:
                 best_metric = ev_metric
                 torch.save(
