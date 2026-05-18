@@ -11,4 +11,4 @@
 #   <root>/train/gray/{real,aug}/ — multi-Canny gray maps
 #   <root>/train/mask/{real,aug}/ — reference outlines
 #   <root>/test/{rgb,gray,mask}/  — optional eval split
-root = "/home/andrzej/datasets/BIPED-canny"
+root = "/absolute/path/to/your/mced-data"
