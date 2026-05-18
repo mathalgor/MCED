@@ -244,7 +244,8 @@ def levels_need_view(dbg_path: Path, tgt_path: Path,
     print(f"== levels-need: {dbg_path.name}  vs  {tgt_path.name}  "
           f"({R.shape[1]}x{R.shape[0]}) ==")
     print(f"  {'level':>5}  {'segs':>5}  {'pixels':>10}  {'mean prob':>10}  "
-          f"|  {'segs_T':>6}  {'pixels_T':>10}  {'mean prob_T':>12}")
+          f"|  {'segs_T':>6}  {'%segs':>6}  {'pixels_T':>10}  {'%pixels':>7}  "
+          f"{'mean prob_T':>12}")
 
     for v in range(255):
         if cnt[v] == 0:
@@ -285,8 +286,11 @@ def levels_need_view(dbg_path: Path, tgt_path: Path,
         else:
             mean_prob_T_str = f"{'n/a':>12}"
 
+        pct_segs = 100.0 * segs_T / n_seg
+        pct_px   = 100.0 * pixels_T / total_px
         print(f"  {v:5d}  {n_seg:5d}  {total_px:10,d}  {mean_prob:10.6f}  "
-              f"|  {segs_T:6d}  {pixels_T:10,d}  {mean_prob_T_str}")
+              f"|  {segs_T:6d}  {pct_segs:5.1f}%  "
+              f"{pixels_T:10,d}  {pct_px:6.2f}%  {mean_prob_T_str}")
     print()
 
 
