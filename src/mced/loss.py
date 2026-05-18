@@ -26,6 +26,29 @@ import numpy as np
 import torch
 
 
+def mse_loss(
+    pred_logits: torch.Tensor,
+    target: torch.Tensor,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Mean squared error between sigmoid(logits) and binary target.
+
+        L = mean( (sigmoid(logits) − target)² )
+
+    With binary target t ∈ {0, 1} this is L2 distance per pixel — every
+    pixel contributes equally, regardless of how many edges there are
+    in the image. Simpler than Jaccard, no 1/union scaling; gives a
+    stronger early-training gradient on confident-bg pixels (where
+    Jaccard gradient is weak)."""
+    if pred_logits.shape != target.shape:
+        raise ValueError(
+            f"shape mismatch: pred={tuple(pred_logits.shape)} "
+            f"target={tuple(target.shape)}")
+    s = torch.sigmoid(pred_logits)
+    diff = s - target
+    loss = (diff * diff).mean()
+    return loss, {"mse": loss}
+
+
 def pixel_loss(
     pred_logits: torch.Tensor,
     target: torch.Tensor,

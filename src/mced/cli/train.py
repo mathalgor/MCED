@@ -28,15 +28,21 @@ from torch.utils.data import DataLoader
 
 from mced.config import load_dataset_paths
 from mced.dataset import MCEDDataset, seg_collate
-from mced.loss import hard_pixel_counts, pixel_loss
+from mced.loss import hard_pixel_counts, mse_loss, pixel_loss
 from mced.model import TEED, count_parameters
 
 
+LOSS_FNS = {
+    "jaccard": pixel_loss,
+    "mse":     mse_loss,
+}
+
+
 def _loss_for(outs: list[torch.Tensor], y: torch.Tensor,
-              deep: bool) -> torch.Tensor:
+              deep: bool, loss_fn) -> torch.Tensor:
     if deep:
-        return sum(pixel_loss(o, y)[0] for o in outs)
-    return pixel_loss(outs[-1], y)[0]
+        return sum(loss_fn(o, y)[0] for o in outs)
+    return loss_fn(outs[-1], y)[0]
 
 
 def _epoch(
@@ -45,6 +51,7 @@ def _epoch(
     device: str,
     deep: bool,
     opt: torch.optim.Optimizer | None,
+    loss_fn,
 ) -> dict[str, float]:
     is_train = opt is not None
     model.train(is_train)
@@ -58,7 +65,7 @@ def _epoch(
             y = batch["mask"].to(device, non_blocking=True)
 
             outs = model(x)
-            loss = _loss_for(outs, y, deep)
+            loss = _loss_for(outs, y, deep, loss_fn)
 
             if is_train:
                 opt.zero_grad()
@@ -108,7 +115,12 @@ def main() -> int:
     ap.add_argument("--batch-size", type=int, default=8,
                     help="train batch size (eval is always 1, full image)")
     ap.add_argument("--num-workers", type=int, default=4)
+    ap.add_argument("--loss", choices=list(LOSS_FNS), default="jaccard",
+                    help="training loss: jaccard (default; soft IoU "
+                         "distance wrong/union) or mse (mean squared "
+                         "error between sigmoid(logits) and target)")
     args = ap.parse_args()
+    loss_fn = LOSS_FNS[args.loss]
 
     if args.crop_size == 0 and args.batch_size != 1:
         print(f"--crop-size=0 requires --batch-size=1; forcing batch_size=1",
@@ -155,7 +167,7 @@ def main() -> int:
     model = TEED().to(args.device)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     print(f"model: TEED  params={count_parameters(model):,}  device={args.device}  "
-          f"deep_supervision={args.deep}  lr={args.lr}  loss=jaccard")
+          f"deep_supervision={args.deep}  lr={args.lr}  loss={args.loss}")
 
     # ---------- train loop ----------
     log: list[dict] = []
@@ -164,8 +176,10 @@ def main() -> int:
     try:
         for epoch in range(1, args.epochs + 1):
             t0 = time.perf_counter()
-            tr = _epoch(model, train_loader, args.device, args.deep, opt)
-            ev = (_epoch(model, test_loader, args.device, args.deep, None)
+            tr = _epoch(model, train_loader, args.device, args.deep, opt,
+                        loss_fn)
+            ev = (_epoch(model, test_loader, args.device, args.deep, None,
+                         loss_fn)
                   if test_loader is not None else None)
             dt = time.perf_counter() - t0
 
