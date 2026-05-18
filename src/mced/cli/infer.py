@@ -48,9 +48,16 @@ def _load_model(ckpt_path: Path, device: str) -> TEED:
     return model
 
 
-def _to_outline_png(prob: np.ndarray, threshold: float) -> np.ndarray:
-    """prob in [0,1], edge=high. Returns uint8 dark-on-white outline."""
+def _to_outline_png(prob: np.ndarray, threshold: float,
+                    gray_u8: np.ndarray | None = None) -> np.ndarray:
+    """prob in [0,1], edge=high. Returns uint8 dark-on-white outline.
+
+    If ``gray_u8`` is given, pixels with ``gray_u8 == 255`` (no edge
+    candidate in multi-Canny) are forced to background regardless of
+    prob. Free gating: no segment computation, just a boolean AND."""
     edge = prob > threshold
+    if gray_u8 is not None:
+        edge &= (gray_u8 < 255)
     out = np.full(prob.shape, 255, dtype=np.uint8)
     out[edge] = 0
     return out
@@ -61,6 +68,7 @@ def _segment_postproc(
     gray_tensor_01: torch.Tensor,
     threshold: float,
     strength_ratio: float = 1.0,
+    seg: np.ndarray | None = None,
 ) -> np.ndarray:
     """For each segment of gray, commit if mean(prob_in_seg) * strength > threshold.
 
@@ -78,8 +86,9 @@ def _segment_postproc(
 
     Returns a binary edge map (bool).
     """
-    segments, _, _ = compute_segments(gray_tensor_01)
-    seg = segments.cpu().numpy()
+    if seg is None:
+        segments, _, _ = compute_segments(gray_tensor_01)
+        seg = segments.cpu().numpy()
     edge = np.zeros_like(prob, dtype=bool)
     n = int(seg.max())
     if n == 0:
@@ -127,11 +136,13 @@ def _prob_to_dark_u8(prob: np.ndarray) -> np.ndarray:
 def _segment_mean_prob(
     prob: np.ndarray,
     gray_tensor_01: torch.Tensor,
+    seg: np.ndarray | None = None,
 ) -> np.ndarray:
     """For each pixel, return the mean probability over its 4-conn gray
     segment. Pixels outside any segment get 0 (= bg in edge=1)."""
-    segments, _, _ = compute_segments(gray_tensor_01)
-    seg = segments.cpu().numpy()
+    if seg is None:
+        segments, _, _ = compute_segments(gray_tensor_01)
+        seg = segments.cpu().numpy()
     n = int(seg.max())
     out = np.zeros_like(prob, dtype=np.float64)
     if n == 0:
@@ -222,14 +233,23 @@ def main() -> int:
             outs = model(x)
             prob = torch.sigmoid(outs[-1])[0, 0].cpu().numpy()
 
+        # Compute 4-conn segments once if any consumer needs them
+        # (segment-postproc + debug-segment + debug-rg all share the same
+        # flood-fill — used to run it twice on the heavy combo).
+        seg_arr = None
+        if args.segment_postproc or args.debug_segment or args.debug_rg:
+            segments_t, _, _ = compute_segments(torch.from_numpy(gray01))
+            seg_arr = segments_t.cpu().numpy()
+
         if args.segment_postproc:
             edge = _segment_postproc(prob, torch.from_numpy(gray01),
                                      args.threshold,
-                                     strength_ratio=args.strength_ratio)
+                                     strength_ratio=args.strength_ratio,
+                                     seg=seg_arr)
             outline = np.full(prob.shape, 255, dtype=np.uint8)
             outline[edge] = 0
         else:
-            outline = _to_outline_png(prob, args.threshold)
+            outline = _to_outline_png(prob, args.threshold, gray_u8=gray_u8)
 
         dt = (time.perf_counter() - t_one) * 1000
         stem = src.stem
@@ -243,7 +263,8 @@ def main() -> int:
             dbg_px = _prob_to_dark_u8(prob)
             cv2.imwrite(str(args.out_dir / f"{stem}.dbgpx.png"), dbg_px, PNG_PARAMS)
         if args.debug_segment or args.debug_rg:
-            seg_mean = _segment_mean_prob(prob, torch.from_numpy(gray01))
+            seg_mean = _segment_mean_prob(prob, torch.from_numpy(gray01),
+                                          seg=seg_arr)
             dbg_seg = _prob_to_dark_u8(seg_mean)
             if args.debug_segment:
                 cv2.imwrite(str(args.out_dir / f"{stem}.dbgseg.png"),
