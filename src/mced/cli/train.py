@@ -119,6 +119,15 @@ def main() -> int:
                     help="training loss: jaccard (default; soft IoU "
                          "distance wrong/union) or mse (mean squared "
                          "error between sigmoid(logits) and target)")
+    ap.add_argument("--resume", type=Path, default=None,
+                    help="continue training from a .pt checkpoint (e.g. "
+                         "./ckpt/best.pt or ./ckpt/last.pt). Loads model "
+                         "weights; if the checkpoint stores 'epoch' the "
+                         "new run starts at epoch+1; if it stores "
+                         "'best_hard_loss' that value becomes the bar to "
+                         "beat so best.pt is overwritten only on real "
+                         "improvement. --epochs is the count of MORE "
+                         "epochs to run, not a new total.")
     args = ap.parse_args()
     loss_fn = LOSS_FNS[args.loss]
 
@@ -169,12 +178,39 @@ def main() -> int:
     print(f"model: TEED  params={count_parameters(model):,}  device={args.device}  "
           f"deep_supervision={args.deep}  lr={args.lr}  loss={args.loss}")
 
-    # ---------- train loop ----------
-    log: list[dict] = []
+    # ---------- resume ----------
+    start_epoch = 1
     best_metric = float("inf")
+    log: list[dict] = []
+    if args.resume is not None:
+        if not args.resume.is_file():
+            print(f"--resume: not a file: {args.resume}", file=sys.stderr)
+            return 1
+        ckpt = torch.load(args.resume, map_location=args.device,
+                          weights_only=False)
+        state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+        model.load_state_dict(state)
+        if isinstance(ckpt, dict):
+            if "epoch" in ckpt:
+                start_epoch = int(ckpt["epoch"]) + 1
+            if "best_hard_loss" in ckpt:
+                best_metric = float(ckpt["best_hard_loss"])
+        print(f"resumed: {args.resume}  start_epoch={start_epoch}  "
+              f"best_metric={best_metric:.6f}")
+        existing_log = args.out_dir / "log.json"
+        if existing_log.is_file():
+            try:
+                with open(existing_log) as f:
+                    log = json.load(f)
+                print(f"loaded {len(log)} epochs from {existing_log}")
+            except Exception as e:
+                print(f"could not read existing log {existing_log}: {e}",
+                      file=sys.stderr)
+
+    # ---------- train loop ----------
     t_start = time.perf_counter()
     try:
-        for epoch in range(1, args.epochs + 1):
+        for epoch in range(start_epoch, start_epoch + args.epochs):
             t0 = time.perf_counter()
             tr = _epoch(model, train_loader, args.device, args.deep, opt,
                         loss_fn)
@@ -191,7 +227,7 @@ def main() -> int:
             improved = (ev_metric == ev_metric  # NaN guard
                         and ev_metric < best_metric)
 
-            line = (f"ep {epoch:4d}/{args.epochs}  "
+            line = (f"ep {epoch:4d}/{start_epoch + args.epochs - 1}  "
                     f"train loss={tr['loss']:.5f} "
                     f"hard={tr['hard_loss']:.4f} "
                     f"(wrong={tr['wrong_px']} union={tr['union_px']})")
@@ -215,7 +251,7 @@ def main() -> int:
                      "best_union_px": ref["union_px"],
                      "args": vars(args)},
                     args.out_dir / "best.pt")
-            if epoch % args.save_every == 0 or epoch == args.epochs:
+            if epoch % args.save_every == 0 or epoch == start_epoch + args.epochs - 1:
                 torch.save(
                     {"model": model.state_dict(), "epoch": epoch,
                      "args": vars(args)},
