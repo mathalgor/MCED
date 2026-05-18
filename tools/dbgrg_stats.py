@@ -13,17 +13,16 @@ Two reporting modes (pick one or both — defaults to ``--levels``):
                 mean prob (= 1 - mean R / 255) over those pixels.
                 Reads the .dbgrg.png alone; target NOT needed.
 
-  --levels-need Like --levels, but also adds per-level optimal-decision
-                columns derived from the target outline:
-                  * opt_B = per-segment majority-vote optimum: fraction
-                            of pixels at this level that the BEST per-
-                            segment commit policy would include, in [0,1]
-                  * opt_C = optimal per-level threshold for prob: the
-                            cutoff that, when applied to the segment
-                            probs at this level (include if prob > thr),
-                            minimises FP+FN inside the level
-                  * diff  = opt_C - mean_prob
-                  * rel   = diff / mean_prob
+  --levels-need Like --levels, but also adds target-filtered columns
+                so you can compare what the model produces with what the
+                target actually wants per level:
+                  * segs_T, pixels_T = count of 4-conn segments at this
+                                       level whose majority of pixels are
+                                       target=edge, and their total pixel
+                                       count
+                  * mean prob_T      = mean prob restricted to those
+                                       target-majority segments (n/a if
+                                       no such segment at this level)
 
   --histograms  Combine .dbgrg.png with a target outline and bucket
                 each pixel into matched_edge / added (FP) / removed (FN)
@@ -214,21 +213,14 @@ def levels_view(dbg_path: Path) -> None:
 
 def levels_need_view(dbg_path: Path, tgt_path: Path,
                      edge_thr: int) -> None:
-    """Per G-level: mean prob + two target-driven optima.
+    """Per G-level: full stats from --levels, plus a target-filtered
+    side showing the same three numbers (segs / pixels / mean prob)
+    restricted to segments where the majority of pixels are target=edge.
 
-    opt_B (per-segment majority): for each 4-conn segment at this level,
-        decide "include" if more than half its pixels are target=edge.
-        Aggregate include-fraction weighted by segment size — the upper
-        bound on what any per-segment commit policy can achieve here.
-        In [0, 1]: 0.0 = exclude all, 1.0 = include all.
-
-    opt_C (per-level optimal threshold): find the prob cutoff t that,
-        applied to segment-mean prob (commit if prob > t), minimises
-        FP + FN inside the level. Returned in prob convention (same as
-        ``mced-infer --threshold``).
-
-    Both express "what would be optimal for this level" — opt_B as a
-    target inclusion fraction, opt_C as an actionable threshold.
+    Read horizontally: "model produced X segs / pixels / mean prob, of
+    which target says T segs / pixels / mean prob should actually exist
+    at this level". Equality on both halves = full agreement; segs_T=0
+    while segs>0 = the level is pure model hallucination here.
     """
     img = cv2.imread(str(dbg_path), cv2.IMREAD_COLOR)
     tgt = cv2.imread(str(tgt_path), cv2.IMREAD_GRAYSCALE)
@@ -251,9 +243,8 @@ def levels_need_view(dbg_path: Path, tgt_path: Path,
 
     print(f"== levels-need: {dbg_path.name}  vs  {tgt_path.name}  "
           f"({R.shape[1]}x{R.shape[0]}) ==")
-    print(f"  {'level':>5}  {'segs':>5}  {'pixels':>10}  "
-          f"{'mean prob':>10}  {'opt_B':>7}  {'opt_C':>7}  "
-          f"{'diff':>8}  {'rel':>8}")
+    print(f"  {'level':>5}  {'segs':>5}  {'pixels':>10}  {'mean prob':>10}  "
+          f"|  {'segs_T':>6}  {'pixels_T':>10}  {'mean prob_T':>12}")
 
     for v in range(255):
         if cnt[v] == 0:
@@ -280,40 +271,22 @@ def levels_need_view(dbg_path: Path, tgt_path: Path,
         )[1:]
         prob_per_seg = 1.0 - (sum_r_per_seg / np.maximum(sizes_per_seg, 1)) / 255.0
 
-        # mean prob across all pixels at this level (weighted by size)
+        # all-pixel side: mean prob weighted by size across the whole level
         mean_prob = 1.0 - (sum_R[v] / cnt[v]) / 255.0
 
-        # B: per-segment majority, weighted by size
+        # target-filtered side: only segments where edges > size/2
         majority_edge = edges_per_seg * 2 > sizes_per_seg
-        opt_B = int(sizes_per_seg[majority_edge].sum()) / total_px
-
-        # C: optimal threshold on segment prob
-        # Sort segments by prob descending; "include first K" gives
-        # wrong(K) = sum(bg of first K) + sum(edges of remaining).
-        order = np.argsort(-prob_per_seg, kind="stable")
-        sorted_b = bg_per_seg[order]
-        sorted_e = edges_per_seg[order]
-        sorted_p = prob_per_seg[order]
-        cum_b = np.concatenate([[0], np.cumsum(sorted_b)])
-        cum_e = np.concatenate([[0], np.cumsum(sorted_e)])
-        total_e = int(sorted_e.sum())
-        wrong_per_K = cum_b + (total_e - cum_e)        # length N+1
-        best_K = int(np.argmin(wrong_per_K))
-        if best_K == 0:
-            opt_C = 1.0                                 # include none
-        elif best_K == n_seg:
-            opt_C = 0.0                                 # include all
+        segs_T = int(majority_edge.sum())
+        pixels_T = int(sizes_per_seg[majority_edge].sum())
+        if pixels_T > 0:
+            sum_R_T = float(sum_r_per_seg[majority_edge].sum())
+            mean_prob_T = 1.0 - (sum_R_T / pixels_T) / 255.0
+            mean_prob_T_str = f"{mean_prob_T:12.6f}"
         else:
-            # threshold strictly between sorted_p[best_K-1] (included)
-            # and sorted_p[best_K] (excluded). Use midpoint.
-            opt_C = float((sorted_p[best_K - 1] + sorted_p[best_K]) / 2.0)
+            mean_prob_T_str = f"{'n/a':>12}"
 
-        diff = opt_C - mean_prob
-        rel = diff / mean_prob if mean_prob > 1e-6 else float("nan")
-        rel_str = f"{rel:+8.2%}" if rel == rel else "   n/a"
-        print(f"  {v:5d}  {n_seg:5d}  {total_px:10,d}  "
-              f"{mean_prob:10.6f}  {opt_B:7.4f}  {opt_C:7.4f}  "
-              f"{diff:+8.4f}  {rel_str}")
+        print(f"  {v:5d}  {n_seg:5d}  {total_px:10,d}  {mean_prob:10.6f}  "
+              f"|  {segs_T:6d}  {pixels_T:10,d}  {mean_prob_T_str}")
     print()
 
 
