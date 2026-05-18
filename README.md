@@ -204,8 +204,11 @@ mced-gen-gray
 # offline augmentations (real → aug) for train, both gray and mask sides
 mced-augment
 
+# generate only 7 instead of 27 transformations with 12 workers
+mced-augment --only-d4 --jobs 12
+
 # train (writes best.pt, last.pt, log.json into ./ckpt)
-mced-train --out-dir ./ckpt --epochs 200
+mced-train --out-dir ckpt --epochs 50
 
 # inference on a folder of RGB
 mced-infer ./ckpt/best.pt ./some_rgb_dir ./outlines
