@@ -124,14 +124,21 @@ class UpConvBlock(nn.Module):
 
 
 class DoubleFusion(nn.Module):
-    """TEED fusion before the final edge map prediction."""
+    """TEED fusion before the final edge map prediction.
+
+    The mid-channel count is ``in_ch * 8`` (was hard-coded as 24, which
+    only worked for in_ch=3). Now also works for in_ch=4 — needed by
+    architectures with a 4th encoder block. For in_ch=3 it is byte-for-
+    byte identical to the original TEED weights, so existing
+    checkpoints keep loading."""
     def __init__(self, in_ch, out_ch):
         super().__init__()
-        self.DWconv1 = nn.Conv2d(in_ch, in_ch * 8, kernel_size=3,
+        mid_ch = in_ch * 8
+        self.DWconv1 = nn.Conv2d(in_ch, mid_ch, kernel_size=3,
                                  stride=1, padding=1, groups=in_ch)
         self.PSconv1 = nn.PixelShuffle(1)
-        self.DWconv2 = nn.Conv2d(24, 24, kernel_size=3,
-                                 stride=1, padding=1, groups=24)
+        self.DWconv2 = nn.Conv2d(mid_ch, mid_ch, kernel_size=3,
+                                 stride=1, padding=1, groups=mid_ch)
         self.AF = Smish()
 
     def forward(self, x):
@@ -239,10 +246,90 @@ class TEEDup(nn.Module):
     forward = TEED.forward
 
 
+class TEEDdeep(nn.Module):
+    """TEED with an added 4th encoder stage (Lever 3 from
+    TEED-varia/EXTENDING.md).
+
+    Adds one more downsample → dense block, doubling the receptive
+    field (was ~32 px, becomes ~64 px on input). The TEED-width
+    channels are kept; only depth grows. Forward returns FIVE outputs
+    (4 side + 1 fused) instead of TEED's 4 (3 side + 1 fused).
+
+    Useful when the model needs more global context — e.g. to decide
+    "this is one continuous edge of an object" instead of evaluating
+    each pixel locally.
+    """
+
+    IN_CHANNELS = 1
+
+    def __init__(self):
+        super().__init__()
+        # Existing 3-block backbone, identical to TEED
+        self.block_1 = DoubleConvBlock(self.IN_CHANNELS, 16, 16, stride=2)
+        self.block_2 = DoubleConvBlock(16, 32, use_act=False)
+        self.dblock_3 = _DenseBlock(1, 32, 48)
+        self.maxpool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+        self.side_1 = SingleConvBlock(16, 32, 2)
+        self.pre_dense_3 = SingleConvBlock(32, 48, 1)
+        self.up_block_1 = UpConvBlock(16, 1)
+        self.up_block_2 = UpConvBlock(32, 1)
+        self.up_block_3 = UpConvBlock(48, 2)
+
+        # New 4th encoder stage at stride 8
+        self.block_3 = DoubleConvBlock(48, 64, use_act=False)
+        self.dblock_4 = _DenseBlock(2, 64, 96)
+        self.side_2 = SingleConvBlock(32, 64, 2)
+        self.pre_dense_4 = SingleConvBlock(64, 96, 1)
+        self.up_block_4 = UpConvBlock(96, 3)              # up_scale=3 for stride 8
+
+        # Fusion now takes 4 side outputs (was 3 in TEED/TEEDup)
+        self.block_cat = DoubleFusion(4, 4)
+
+        self.apply(weight_init)
+
+    _slice = TEED.__dict__["_slice"]
+
+    def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
+        assert x.ndim == 4, x.shape
+        h, w = x.shape[-2], x.shape[-1]
+
+        block_1 = self.block_1(x)
+        block_1_side = self.side_1(block_1)
+
+        block_2 = self.block_2(block_1)
+        block_2_down = self.maxpool(block_2)              # stride 4
+        block_2_add = block_2_down + block_1_side
+
+        block_3_pre_dense = self.pre_dense_3(block_2_down)
+        dblock_3_out, _ = self.dblock_3(
+            [block_2_add, block_3_pre_dense])             # stride 4, 48 ch
+
+        # --- 4th stage ---
+        block_3 = self.block_3(dblock_3_out)              # stride 4, 64 ch
+        block_3_down = self.maxpool(block_3)              # stride 8, 64 ch
+        block_2_side2 = self.side_2(block_2_down)         # stride 8, 64 ch (1x1 conv stride 2)
+        block_3_add = block_3_down + block_2_side2
+
+        block_4_pre_dense = self.pre_dense_4(block_3_down)
+        block_4, _ = self.dblock_4(
+            [block_3_add, block_4_pre_dense])             # stride 8, 96 ch
+
+        out_1 = self._slice(self.up_block_1(block_1), (h, w))
+        out_2 = self._slice(self.up_block_2(block_2), (h, w))
+        out_3 = self._slice(self.up_block_3(dblock_3_out), (h, w))
+        out_4 = self._slice(self.up_block_4(block_4), (h, w))
+
+        results = [out_1, out_2, out_3, out_4]
+        fused = self.block_cat(torch.cat(results, dim=1))
+        results.append(self._slice(fused, (h, w)))
+        return results
+
+
 # Public dispatch: name → class. mced-train / mced-infer use this.
 MODELS: dict[str, type[nn.Module]] = {
-    "teed":   TEED,
-    "teedup": TEEDup,
+    "teed":     TEED,
+    "teedup":   TEEDup,
+    "teeddeep": TEEDdeep,
 }
 
 
