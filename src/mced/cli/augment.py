@@ -68,6 +68,10 @@ D4_TRANSFORMS: dict[str, Callable[[np.ndarray], np.ndarray]] = {
 # 15-degree rotations excluding the three D4 angles (90/180/270).
 ROT_ANGLES: list[int] = [a for a in range(15, 360, 15) if a % 90 != 0]
 
+# Portrait preset: only flipH and small ±5/±10/±15 rotations. No vertical
+# flip, no 90°/180°/270° rotations — those are invalid for upright faces.
+PORTRAIT_ANGLES: list[int] = [5, 355, 10, 350, 15, 345]  # ±5, ±10, ±15
+
 
 def rotate_nearest(img: np.ndarray, angle_deg: float) -> np.ndarray:
     """Rotate around centre with nearest-neighbour interpolation,
@@ -98,6 +102,26 @@ def build_transforms() -> dict[str, Callable[[np.ndarray], np.ndarray]]:
 TRANSFORMS: dict[str, Callable[[np.ndarray], np.ndarray]] = build_transforms()
 
 
+def build_portrait_transforms() -> dict[str, Callable[[np.ndarray], np.ndarray]]:
+    ts: dict[str, Callable[[np.ndarray], np.ndarray]] = {
+        "flipH": lambda a: np.fliplr(a),
+    }
+    for a in PORTRAIT_ANGLES:
+        ts[f"r{a}"] = (lambda ang: (lambda img: rotate_nearest(img, ang)))(a)
+    return ts
+
+
+PORTRAIT_TRANSFORMS: dict[str, Callable[[np.ndarray], np.ndarray]] = build_portrait_transforms()
+
+
+def transforms_for(preset: str) -> dict[str, Callable[[np.ndarray], np.ndarray]]:
+    if preset == "d4":
+        return D4_TRANSFORMS
+    if preset == "portrait":
+        return PORTRAIT_TRANSFORMS
+    return TRANSFORMS
+
+
 def list_stems(d: Path) -> dict[str, Path]:
     out: dict[str, Path] = {}
     for p in sorted(d.iterdir()):
@@ -107,16 +131,16 @@ def list_stems(d: Path) -> dict[str, Path]:
 
 
 def _process_one_side(
-    args_tuple: tuple[str, str, str, bool, bool],
+    args_tuple: tuple[str, str, str, bool, str],
 ) -> tuple[str, int, int, int, float]:
     """Worker: augment one source file into ``out_dir``.
     Returns (stem, wrote, skipped, failed, dt_ms)."""
-    src_path, out_dir, stem, overwrite, only_d4 = args_tuple
+    src_path, out_dir, stem, overwrite, preset = args_tuple
     t0 = time.perf_counter()
     img = cv2.imread(src_path, cv2.IMREAD_GRAYSCALE)
     if img is None:
         return (stem, 0, 0, 1, (time.perf_counter() - t0) * 1000)
-    transforms = D4_TRANSFORMS if only_d4 else TRANSFORMS
+    transforms = transforms_for(preset)
     wrote = skipped = failed = 0
     for tag, fn in transforms.items():
         out_path = Path(out_dir) / f"{stem}__{tag}.png"
@@ -133,7 +157,7 @@ def _process_one_side(
 
 def _run_side(
     label: str, real_dir: Path, aug_dir: Path, overwrite: bool, jobs: int,
-    only_d4: bool = False,
+    preset: str = "full",
 ) -> tuple[int, int, int]:
     stems = list_stems(real_dir)
     if not stems:
@@ -141,8 +165,8 @@ def _run_side(
         return (0, 0, 1)
     aug_dir.mkdir(parents=True, exist_ok=True)
     n = len(stems)
-    n_tx = len(D4_TRANSFORMS if only_d4 else TRANSFORMS)
-    work = [(str(stems[s]), str(aug_dir), s, overwrite, only_d4)
+    n_tx = len(transforms_for(preset))
+    work = [(str(stems[s]), str(aug_dir), s, overwrite, preset)
             for s in sorted(stems)]
 
     wrote = skipped = failed = 0
@@ -185,12 +209,15 @@ def main() -> int:
                     help="parallel worker processes (default: min(8, cpu_count))")
     ap.add_argument("--overwrite", action="store_true",
                     help="overwrite existing files in aug dirs (default: skip)")
+    ap.add_argument("--preset", choices=["full", "d4", "portrait"],
+                    default="full",
+                    help="transform preset: 'full' = 7 D4 + 20 15° rotations "
+                         "(27 total, default); 'd4' = 7 bit-exact D4 only; "
+                         "'portrait' = flipH + ±5/±10/±15 rotations (7 total) "
+                         "— no vertical flip, no 90/180/270, suitable for "
+                         "upright faces")
     ap.add_argument("--only-d4", action="store_true",
-                    help="generate only the 7 bit-exact D4 transforms "
-                         "(r90/r180/r270/flipH/flipV/trans/atrans) and "
-                         "skip the 20 nearest-neighbour 15° rotations. "
-                         "Useful on small datasets where the 15° staircase "
-                         "mask biases the model toward over-prediction")
+                    help="deprecated alias for --preset d4")
     ap.add_argument("--auto-gray", action="store_true",
                     help="use train/gray/{real,aug} from mced.toml for "
                          "the gray side (no need to type paths)")
@@ -198,6 +225,11 @@ def main() -> int:
                     help="use train/mask/{real,aug} from mced.toml for "
                          "the mask side")
     args = ap.parse_args()
+
+    if args.only_d4:
+        if args.preset != "full":
+            ap.error("pass either --preset or --only-d4, not both")
+        args.preset = "d4"
 
     # --auto-* flags resolve to the standard layout from mced.toml. If
     # called bare (no --gray/--mask/--auto-*), behave as full auto on
@@ -224,7 +256,7 @@ def main() -> int:
             print(f"--gray real dir does not exist: {gr}", file=sys.stderr)
             return 1
         _, _, f = _run_side("gray", gr, ga, args.overwrite, args.jobs,
-                            only_d4=args.only_d4)
+                            preset=args.preset)
         overall_fail += f
     if args.mask:
         mr, ma = args.mask
@@ -232,7 +264,7 @@ def main() -> int:
             print(f"--mask real dir does not exist: {mr}", file=sys.stderr)
             return 1
         _, _, f = _run_side("mask", mr, ma, args.overwrite, args.jobs,
-                            only_d4=args.only_d4)
+                            preset=args.preset)
         overall_fail += f
 
     return 0 if overall_fail == 0 else 2
